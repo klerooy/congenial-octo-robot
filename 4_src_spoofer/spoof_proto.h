@@ -1,0 +1,24 @@
+/* Wire protocol revision shared by the user-mode tool and the kernel image.
+ *
+ * This is the ONLY place the value is defined.  The driver is a standalone
+ * translation unit (no user-mode headers), so it includes this file directly
+ * as "../spoof_proto.h".  Bumping the value here forces both sides to be
+ * rebuilt together: a mapped image that reports anything else is refused with
+ * a reboot message instead of being driven with a mismatched layout.
+ *
+ * History:
+ *   0x00010005  reply dump, stat counters, completion routine for async
+ *               property replies
+ *   0x00010006  property replies are rewritten only in the caller's output
+ *               buffer after the dispatch returns; the kernel no longer
+ *               touches IO_STACK_LOCATION (that caused bugcheck 0x44)
+ *   0x00010007  the reply is rewritten from a completion routine planted only
+ *               in the topmost stack location of the IRP; lower partmgr hops
+ *               (volume, partition, disk) pass through untouched
+ */
+#ifndef SPOOF_PROTO_H
+#define SPOOF_PROTO_H
+
+#define SPOOF_WIRE_PROTO 0x00010007u
+
+#endif /* SPOOF_PROTO_H */

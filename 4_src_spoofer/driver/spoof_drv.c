@@ -1,0 +1,1534 @@
+/* spoof_drv.c - manually-mapped kernel side of RRSpoof.
+ *
+ * Two jobs:
+ *   - rewrite the serial/model/revision in IOCTL_STORAGE_QUERY_PROPERTY
+ *     StorageDeviceProperty replies by hooking the disk driver's
+ *     IRP_MJ_DEVICE_CONTROL dispatch and completing through a local routine;
+ *   - patch the physical SMBIOS table in place, after locating it through
+ *     ntoskrnl's WmipSMBiosTablePhysicalAddress/WmipSMBiosTableLength globals.
+ *
+ * Transport is the same pagefile-section channel the cheat driver uses: the
+ * user side creates a named section, the worker maps it, serves one request per
+ * timer tick and writes the reply back.  No thread starts in this image.
+ *
+ * Build: 3_src_driver/build_spoof.bat (cl /DRIVER, /NODEFAULTLIB).
+ */
+typedef unsigned char      u8;
+typedef unsigned short     u16;
+typedef unsigned int       u32;
+typedef unsigned long long u64;
+typedef unsigned short     wchar;
+typedef long               ntstatus;
+
+#define NT_SUCCESS(s) ((s) >= 0)
+#define STATUS_SUCCESS                ((ntstatus)0)
+#define STATUS_UNSUCCESSFUL           ((ntstatus)0xC0000001)
+#define STATUS_INVALID_PARAMETER      ((ntstatus)0xC000000D)
+#define STATUS_ACCESS_DENIED          ((ntstatus)0xC0000022)
+#define STATUS_NOT_FOUND              ((ntstatus)0xC0000225)
+#define STATUS_INSUFFICIENT_RESOURCES ((ntstatus)0xC000009A)
+
+#define POOL_NX 0x200u
+#define SECTION_VIEW_SIZE 0x40000u
+#define IDLE_CLOSE_LOOPS 400u
+
+ntstatus DriverEntry(void* driverObject, void* registryPath);
+void* volatile _sp_reloc_anchor = (void*)&DriverEntry;
+
+u64 __rdtsc(void);
+#pragma intrinsic(__rdtsc)
+void _ReadWriteBarrier(void);
+#pragma intrinsic(_ReadWriteBarrier)
+
+static u32 g_tag;
+static u32 make_tag(void) {
+    u64 t = __rdtsc();
+    u32 v = (u32)(t ^ (t >> 32)) ^ 0x51ED270Bu;
+    return v ? v : 1u;
+}
+
+#define WIRE_KEY       0x5A5A5A6Bu
+#define REQ_ENC        (0x32505253u ^ WIRE_KEY)
+#define REP_ENC        (0x32505252u ^ WIRE_KEY)
+static u32 req_magic(void) { return REQ_ENC ^ WIRE_KEY; }
+static u32 rep_magic(void) { return REP_ENC ^ WIRE_KEY; }
+
+#define OFF_REQ  0x0000u
+#define OFF_REP  0x0040u
+#define OFF_GEN  0x0080u
+#define OFF_DATA 0x1000u
+
+#define OP_PING   0x00u
+#define OP_SMBIOS 0x01u
+#define OP_DISK   0x02u
+#define OP_TPM    0x03u
+#define OP_STAT   0x04u
+#define OP_STOP   0xFEu
+
+/* Reported in REP.reserved on PING.  Defined once in the shared header so the
+ * host build and this image cannot disagree; see spoof_proto.h. */
+#include "../spoof_proto.h"
+#define PROTO     SPOOF_WIRE_PROTO
+
+#define ST_PING        0x50u
+#define ST_SMBIOS_OK   0x60u
+#define ST_SMBIOS_NOP  0x61u
+#define ST_SMBIOS_MAP  0x62u
+#define ST_SMBIOS_DRIFT 0x63u
+#define ST_DISK_OK     0x70u
+#define ST_DISK_NODRV  0x71u
+#define ST_DISK_NOADM  0x72u
+#define ST_TPM_OK      0x80u
+#define ST_TPM_NODRV   0x81u
+#define ST_TPM_NOADM   0x82u
+#define ST_BAD         0x52u
+
+#define IOCTL_STORAGE_QUERY_PROPERTY 0x002D1400u
+#define IOCTL_STORAGE_PROTOCOL_COMMAND 0x002D3140u
+#define IOCTL_SMART_RCV_DRIVE_DATA 0x0007C088u
+#define IOCTL_SCSI_PASS_THROUGH 0x0004D004u
+#define IOCTL_SCSI_PASS_THROUGH_DIRECT 0x0004D008u
+#define IOCTL_ATA_PASS_THROUGH 0x0004D024u
+#define IOCTL_ATA_PASS_THROUGH_DIRECT 0x0004D028u
+#define IOCTL_TPM_SUBMIT 0x0022C014u
+#define IRP_MJ_DEVICE_CONTROL 0x0Eu
+
+/* ---- minimal kernel types --------------------------------------------- */
+typedef struct { u16 Length, MaximumLength; wchar* Buffer; } USTR;
+typedef struct {
+    u32 Length, Pad0; void* RootDirectory; USTR* ObjectName;
+    u32 Attributes, Pad1; void *SecurityDescriptor, *SecurityQualityOfService;
+} OBJ;
+typedef struct { u32 LowPart; long HighPart; } PA;
+typedef struct { PA BaseAddress; long long NumberOfBytes; } PM_RANGE;
+
+typedef struct { void* Flink; void* Blink; } LIST_LINKS;
+typedef void (*WORKER_ROUTINE)(void*);
+typedef struct { LIST_LINKS List; WORKER_ROUTINE WorkerRoutine; void* Parameter; } WORK_ITEM;
+
+/* IRP / IO_STACK_LOCATION offsets for x64 (stable across Win10/Win11).
+ * IO_STACK_LOCATION: Parameters at 0x08, CompletionRoutine 0x38, Context 0x40.
+ * Parameters.DeviceIoControl: OutputBufferLength +0x00, InputBufferLength
+ * +0x08 (ULONG_PTR), IoControlCode +0x10, Type3InputBuffer +0x18. */
+#define IRP_SYSBUF   0x18
+#define IRP_STATUS   0x30
+#define IRP_INFO     0x38
+#define IRP_USERBUF  0x70
+#define IRP_CURSTK   0xB8
+#define IRP_STACKCNT 0x42
+#define IRP_CURLOC   0x43
+#define IOS_PARAMS   0x08
+#define IOS_CTLCODE  0x10   /* Parameters.DeviceIoControl.IoControlCode */
+#define IOS_OUTLEN   0x00   /* Parameters.DeviceIoControl.OutputBufferLength */
+#define IOS_INLEN    0x08   /* Parameters.DeviceIoControl.InputBufferLength  */
+#define IOS_COMPL    0x38
+#define IOS_COMPCTX  0x40
+#define IOS_CONTROL  0x03
+#define IOS_SIZE     0x48
+#define DEV_DRVOBJ   0x08
+#define DRV_MAJOR    0x70
+#define DRV_UNLOAD   0x68
+
+#pragma pack(push, 1)
+typedef struct {
+    u32 magic, seq, op, pid, a0, a1;
+    u64 a, b;
+} REQ;
+typedef struct {
+    u32 magic, seq;
+    ntstatus status;
+    u32 stage;
+    u64 hits, blocks, physical;
+    u32 length, reserved;
+    u32 done;
+} REP;
+
+typedef struct {
+    u32 offset, len;
+    u8 old[64];
+    u8 newb[64];
+} PATCH;
+typedef struct {
+    u32 count, table_len;
+    u64 expect0;
+    u32 reserved[4];
+} SMB_HDR;
+typedef struct {
+    u32 serial_len, model_len, rev_len;
+    u8 old_serial[64], new_serial[64];
+    u8 old_model[96], new_model[96];
+    u8 old_rev[32], new_rev[32];
+} RULE;
+typedef struct {
+    u32 count, enabled;
+    u32 reserved[6];
+} DISK_HDR;
+typedef struct {
+    u32 enabled, flags;
+    u32 manufacturer;
+    u32 vendor1, vendor2, vendor3, vendor4;
+    u32 fw1, fw2;
+    u32 ek_type, reserved0;
+    u8  ek_modulus[256];
+    u8  ek_ecc_x[32];
+    u8  ek_ecc_y[32];
+    u32 reserved[4];
+} TPM_HDR;
+#pragma pack(pop)
+
+/* ---- imports ----------------------------------------------------------- */
+__declspec(dllimport) ntstatus PsLookupProcessByProcessId(void* pid, void** out);
+__declspec(dllimport) void*    PsReferencePrimaryToken(void* process);
+__declspec(dllimport) void     PsDereferencePrimaryToken(void* token);
+__declspec(dllimport) u8       SeTokenIsAdmin(void* token);
+__declspec(dllimport) void     ObfDereferenceObject(void* obj);
+__declspec(dllimport) void*    ExAllocatePoolWithTag(u32 pool, u64 size, u32 tag);
+__declspec(dllimport) void     ExFreePoolWithTag(void* p, u32 tag);
+__declspec(dllimport) void     ExFreePool(void* p);
+__declspec(dllimport) ntstatus IoGetDeviceObjectPointer(USTR* name, u32 access,
+                                                        void** file, void** dev);
+__declspec(dllimport) void*    IoGetAttachedDeviceReference(void* dev);
+__declspec(dllimport) void*    RtlPcToFileHeader(void* pc, void** base);
+__declspec(dllimport) u64      RtlCompareMemory(const void* a, const void* b, u64 n);
+__declspec(dllimport) void*    MmMapIoSpace(PA pa, u64 size, u32 protect);
+__declspec(dllimport) void     MmUnmapIoSpace(void* base, u64 size);
+__declspec(dllimport) PM_RANGE* MmGetPhysicalMemoryRanges(void);
+__declspec(dllimport) u8       MmIsAddressValid(void* va);
+
+__declspec(dllimport) ntstatus ZwOpenSection(void** handle, u32 access, OBJ* oa);
+__declspec(dllimport) ntstatus ZwMapViewOfSection(void* section, void* process,
+                                                  void** base, u64 zeroBits,
+                                                  u64 commitSize, void* offset,
+                                                  u64* viewSize, u32 inherit,
+                                                  u32 allocType, u32 protect);
+__declspec(dllimport) ntstatus ZwUnmapViewOfSection(void* process, void* base);
+__declspec(dllimport) ntstatus ZwClose(void* handle);
+
+__declspec(dllimport) void ExQueueWorkItem(void* item, u32 queueType);
+__declspec(dllimport) void KeInitializeTimer(void* timer);
+__declspec(dllimport) void KeInitializeDpc(void* dpc, void* routine, void* context);
+__declspec(dllimport) u8   KeSetTimer(void* timer, u64 dueTime, void* dpc);
+__declspec(dllimport) u8   KeCancelTimer(void* timer);
+__declspec(dllimport) void KeFlushQueuedDpcs(void);
+__declspec(dllimport) ntstatus KeDelayExecutionThread(u8 waitMode, u8 alertable,
+                                                      long long* interval);
+
+static void*    g_handle;
+static void*    g_view;
+static u32      g_gen;
+static u32      g_last_seq;
+static u32      g_idle;
+static volatile long g_stop;
+static WORK_ITEM g_work;
+static __declspec(align(16)) u8 g_timer[0x100];
+static __declspec(align(16)) u8 g_dpc[0x100];
+static volatile long g_in_work;
+static volatile long g_queued;
+
+static void zero(void* p, u32 n) { u8* b = (u8*)p; while (n--) *b++ = 0; }
+static void copy(void* d, const void* s, u32 n) {
+    u8* dd = (u8*)d; const u8* ss = (const u8*)s;
+    while (n--) *dd++ = *ss++;
+}
+static int eq(const void* a, const void* b, u32 n) {
+    const u8* x = (const u8*)a; const u8* y = (const u8*)b;
+    while (n--) if (*x++ != *y++) return 0;
+    return 1;
+}
+static void sleep_ms(long ms) {
+    long long i = -10000LL * (long long)ms;
+    KeDelayExecutionThread(0, 0, &i);
+}
+static u32 wlen(const wchar* s) { u32 n = 0; while (s[n]) ++n; return n; }
+static void put_ascii(wchar* d, u32* p, const char* s) {
+    while (*s) d[(*p)++] = (wchar)(u8)*s++;
+}
+
+/* ---- channel ----------------------------------------------------------- */
+static void decode_suffix(char* out) {
+    /* "SpfChan_9C21" XOR 0xA7 */
+    static const u8 e[] = {
+        'S' ^ 0xA7, 'p' ^ 0xA7, 'f' ^ 0xA7, 'C' ^ 0xA7,
+        'h' ^ 0xA7, 'a' ^ 0xA7, 'n' ^ 0xA7, '_' ^ 0xA7,
+        '9' ^ 0xA7, 'C' ^ 0xA7, '2' ^ 0xA7, '1' ^ 0xA7
+    };
+    u32 i;
+    for (i = 0; i < sizeof e; ++i) out[i] = (char)(e[i] ^ 0xA7);
+    out[sizeof e] = 0;
+}
+static void build_name(wchar* dst, u32 session, const char* suffix) {
+    u32 p = 0;
+    if (!session) put_ascii(dst, &p, "\\BaseNamedObjects\\");
+    else {
+        char num[4]; int n = 0; u32 s = session;
+        put_ascii(dst, &p, "\\Sessions\\");
+        do { num[n++] = (char)('0' + (s % 10)); s /= 10; } while (s);
+        while (n) dst[p++] = (wchar)num[--n];
+        put_ascii(dst, &p, "\\BaseNamedObjects\\");
+    }
+    put_ascii(dst, &p, suffix);
+    dst[p] = 0;
+}
+static int open_section(const wchar* name) {
+    USTR us;
+    OBJ oa;
+    ntstatus st;
+    u64 vs = SECTION_VIEW_SIZE;
+    us.Length = (u16)(wlen(name) * 2);
+    us.MaximumLength = us.Length;
+    us.Buffer = (wchar*)name;
+    zero(&oa, sizeof oa);
+    oa.Length = sizeof oa;
+    oa.ObjectName = &us;
+    oa.Attributes = 0x40;
+    st = ZwOpenSection(&g_handle, 0x7, &oa);
+    if (!NT_SUCCESS(st)) { g_handle = 0; return 0; }
+    st = ZwMapViewOfSection(g_handle, (void*)-1, &g_view, 0, 0, 0, &vs, 2, 0, 0x04);
+    if (!NT_SUCCESS(st)) {
+        ZwClose(g_handle);
+        g_handle = 0; g_view = 0;
+        return 0;
+    }
+    return 1;
+}
+static int channel_open(void) {
+    wchar name[96]; char suffix[17]; u32 s;
+    decode_suffix(suffix);
+    for (s = 0; s < 16; ++s) {
+        build_name(name, s, suffix);
+        if (open_section(name)) return 1;
+    }
+    return 0;
+}
+static void channel_close(void) {
+    if (g_view) { ZwUnmapViewOfSection((void*)-1, g_view); g_view = 0; }
+    if (g_handle) { ZwClose(g_handle); g_handle = 0; }
+}
+static void* ch(u32 off) { return g_view ? (u8*)g_view + off : 0; }
+
+static int caller_admin(u32 pid) {
+    void* proc = 0;
+    void* tok;
+    int ok = 0;
+    if (!pid) return 0;
+    if (!NT_SUCCESS(PsLookupProcessByProcessId((void*)(u64)pid, &proc))) return 0;
+    tok = PsReferencePrimaryToken(proc);
+    if (tok) {
+        ok = SeTokenIsAdmin(tok) != 0;
+        PsDereferencePrimaryToken(tok);
+    }
+    ObfDereferenceObject(proc);
+    return ok;
+}
+
+/* ---- SMBIOS ------------------------------------------------------------ */
+static void* ntos_base(void) {
+    void* base = 0;
+    if (RtlPcToFileHeader((void*)&MmMapIoSpace, &base) && base) return base;
+    return 0;
+}
+static u32 pe_size(void* base) {
+    u8* b = (u8*)base;
+    u32 lf = *(u32*)(b + 0x3C);
+    if (lf < 0x40 || lf > 0x1000) return 0;
+    if (*(u32*)(b + lf) != 0x00004550u) return 0;
+    return *(u32*)(b + lf + 0x18 + 0x38);
+}
+static u8* find_pat(u8* base, u32 size, const u8* pat, const u8* msk, u32 n) {
+    u32 i, j;
+    if (!base || size < n) return 0;
+    for (i = 0; i + n <= size; ++i) {
+        for (j = 0; j < n; ++j)
+            if (msk[j] && base[i + j] != pat[j]) break;
+        if (j == n) return base + i;
+    }
+    return 0;
+}
+typedef struct { u64 ptr; u32 len; } SMB_CAND;
+
+/* The init path allocates a pool buffer and stores the *virtual* address in
+ * the first global, so candidates are validated before any dereference.  Two
+ * call sites match the load pair; only one owns the real globals, and a wrong
+ * pick would read unrelated kernel data, so every candidate is checked. */
+static int in_image(void* base, u32 size, u64 p) {
+    u64 b = (u64)base;
+    return p >= b && p + 4 <= b + size;
+}
+static u32 find_smbios(SMB_CAND* out, u32 max) {
+    static const u8 p1[] = { 0x48,0x8B,0x0D,0,0,0,0,0x48,0x85,0xC9,0x74,0,0x8B,0x15 };
+    static const u8 m1[] = { 1,1,1,0,0,0,0,1,1,1,1,0,1,1 };
+    void* base = ntos_base();
+    u32 size, off = 0, n = 0;
+    if (!base || !max) return 0;
+    size = pe_size(base);
+    if (!size || size > 0x4000000u) return 0;
+    while (off + sizeof p1 <= size && n < max) {
+        u8* p = find_pat((u8*)base + off, size - off, p1, m1, sizeof p1);
+        u64 t1, t2, v;
+        u32 l, k, dup = 0;
+        if (!p) break;
+        off = (u32)(p - (u8*)base) + 1;
+        t1 = (u64)(p + 7 + (long)(int)*(u32*)(p + 3));
+        /* Same instruction triple loads the length global; deriving it here
+         * removes the dependency on a separate call-site pattern that moved
+         * between kernel builds. */
+        t2 = (u64)(p + 18 + (long)(int)*(u32*)(p + 14));
+        if (!in_image(base, size, t1) || !in_image(base, size, t2)) continue;
+        v = *(u64*)t1;
+        l = *(u32*)t2;
+        if (!v || l < 16 || l > 0x200000u) continue;
+        for (k = 0; k < n; ++k) if (out[k].ptr == v) dup = 1;
+        if (!dup) { out[n].ptr = v; out[n].len = l; ++n; }
+    }
+    return n;
+}
+static int kv_span_ok(u64 a, u32 n) {
+    return n && MmIsAddressValid((void*)a) &&
+           MmIsAddressValid((void*)(a + n - 1));
+}
+/* The cached copy starts with a small header before the table; the exact
+ * prefix size differs between builds, so probe the usual offsets and accept
+ * the first one whose first eight bytes are the scanned table. */
+static u8* resolve_cached(u64 p, u64 expect0, u32 tlen) {
+    u32 k;
+    for (k = 0; k <= 16; k += 4) {
+        u64 a = p + k;
+        if (!kv_span_ok(a, tlen)) continue;
+        if (*(u64*)a == expect0) return (u8*)a;
+    }
+    return 0;
+}
+static u8* map_phys_span(u64 pa, u32 tlen, void** base, u64* blen) {
+    u64 page = pa & ~0xFFFull;
+    u32 off = (u32)(pa & 0xFFFull);
+    u64 sz = (u64)off + tlen;
+    void* m;
+    if (sz < 8 || sz > 0x400000u) return 0;
+    m = MmMapIoSpace(*(PA*)&page, sz, 0);
+    if (!m) return 0;
+    *base = m; *blen = sz;
+    return (u8*)m + off;
+}
+static int phys_in_ram(u64 pa) {
+    PM_RANGE* r = MmGetPhysicalMemoryRanges();
+    PM_RANGE* it;
+    int ok = 0;
+    if (!r) return 0;
+    for (it = r; it->NumberOfBytes; ++it) {
+        u64 b = ((u64)it->BaseAddress.HighPart << 32) | it->BaseAddress.LowPart;
+        u64 n = (u64)it->NumberOfBytes;
+        if (pa >= b && pa + 8 <= b + n) { ok = 1; break; }
+    }
+    ExFreePool(r);
+    return ok;
+}
+/* Fallback: scan ntoskrnl writable data for a PHYSICAL_ADDRESS whose mapped
+ * first bytes equal the table header the user sent.  WmipSMBiosTableLength sits
+ * near the address in the data section, so a nearby matching dword is used as
+ * a cheap filter before any mapping.  The table may be unaligned and may live
+ * in reserved firmware memory, so alignment and the RAM map are not required;
+ * a length hint plus a low-address cap keeps the probes narrow. */
+static int scan_phys_ptr(u64 expect0, u32 want_len, u64* out) {
+    void* base = ntos_base();
+    u32 size;
+    u8* b = (u8*)base;
+    u32 lf, opt, nsec, si;
+    u8* sec;
+    if (!base) return 0;
+    size = pe_size(base);
+    if (!size) return 0;
+    lf = *(u32*)(b + 0x3C);
+    opt = *(u16*)(b + lf + 0x14);
+    nsec = *(u16*)(b + lf + 0x06);
+    sec = b + lf + 0x18 + opt;
+    for (si = 0; si < nsec && si < 16; ++si, sec += 0x28) {
+        u32 va = *(u32*)(sec + 0x0C);
+        u32 vs = *(u32*)(sec + 0x08);
+        u32 ch = *(u32*)(sec + 0x24);
+        u32 off;
+        if (!(ch & 0x80000000u)) continue;         /* writable only */
+        if (!vs || va + vs > size) continue;
+        for (off = 0; off + 24 < vs; off += 8) {
+            u64 v = *(u64*)(b + va + off);
+            void* mbase = 0;
+            u64 mlen = 0;
+            u8* t;
+            if (!v || v > 0x100000000ull) continue;   /* below 4 GB      */
+            if (*(u32*)(b + va + off + 8) != want_len &&
+                *(u32*)(b + va + off + 12) != want_len &&
+                *(u32*)(b + va + off + 16) != want_len &&
+                *(u32*)(b + va + off + 24) != want_len) continue;
+            if (!phys_in_ram(v) && v >= 0x1000000ull) continue;
+            t = map_phys_span(v, 8, &mbase, &mlen);
+            if (t) {
+                int hit = (*(u64*)t == expect0);
+                MmUnmapIoSpace(mbase, mlen);
+                if (hit) { *out = v; return 1; }
+            }
+        }
+    }
+    return 0;
+}
+#define SMB_MAX_CAND 6
+static int smb_sum_ok(const u8* p, u32 n) {
+    u32 i, s = 0;
+    for (i = 0; i < n; ++i) s += p[i];
+    return (s & 0xFFu) == 0;
+}
+/* The firmware table is announced by an entry point in the BIOS area or the
+ * EBDA.  Reading it through the entry point reaches the same bytes a kernel
+ * anti-cheat maps directly, independently of the WMI cache. */
+static u8* scan_entry(u64 start, u32 span, u32 want_len, u64* pa) {
+    void* base = 0;
+    u64 bs = 0;
+    u8* m;
+    u32 off;
+    u8* hit = 0;
+    m = map_phys_span(start, span, &base, &bs);
+    if (!m) return 0;
+    for (off = 0; off + 0x20 <= span; off += 16) {
+        u8* e = m + off;
+        if (e[0] == '_' && e[1] == 'S' && e[2] == 'M' && e[3] == '3' &&
+            e[4] == '_' && e[6] >= 0x18 && e[6] <= 0x40 &&
+            smb_sum_ok(e, e[6])) {
+            u32 l = *(u32*)(e + 0x0C);
+            u64 a = *(u64*)(e + 0x10);
+            if (l == want_len && a && a < 0x100000000000ull) {
+                *pa = a; hit = e; break;
+            }
+        }
+    }
+    if (!hit) {
+        for (off = 0; off + 0x20 <= span; off += 16) {
+            u8* e = m + off;
+            if (e[0] == '_' && e[1] == 'S' && e[2] == 'M' && e[3] == '_' &&
+                e[5] >= 0x1E && e[5] <= 0x40 && smb_sum_ok(e, e[5]) &&
+                e[0x10] == '_' && e[0x11] == 'D' && e[0x12] == 'M' &&
+                e[0x13] == 'I' && e[0x14] == '_' &&
+                smb_sum_ok(e + 0x10, 0x0F)) {
+                u32 l = *(u32*)(e + 0x16);
+                u32 a = *(u32*)(e + 0x1A);
+                if (l == want_len && a) { *pa = a; hit = e; break; }
+            }
+        }
+    }
+    MmUnmapIoSpace(base, bs);
+    return hit;
+}
+static int find_fw_table(u32 want_len, u64* pa) {
+    if (scan_entry(0xF0000, 0x10000, want_len, pa)) return 1;
+    if (scan_entry(0xE0000, 0x10000, want_len, pa)) return 1;
+    if (scan_entry(0x9F000, 0x1000, want_len, pa)) return 1;
+    return 0;
+}
+static u32 patch_table(u8* tab, u32 len, const PATCH* p, u32 n, u32* blocks) {
+    u32 i, hits = 0;
+    for (i = 0; i < n; ++i) {
+        const PATCH* q = &p[i];
+        if (!q->len || q->len > 64 || q->offset + q->len > len) { ++*blocks; continue; }
+        /* Already at the requested value: satisfied, not drift.  This makes
+         * apply/restore idempotent and lets a restore on a freshly booted
+         * machine (table back to the firmware's own bytes) finish cleanly. */
+        if (eq(tab + q->offset, q->newb, q->len)) { ++hits; continue; }
+        if (!eq(tab + q->offset, q->old, q->len)) { ++*blocks; continue; }
+        copy(tab + q->offset, q->newb, q->len);
+        ++hits;
+    }
+    return hits;
+}
+static ntstatus do_smbios(const SMB_HDR* h, const PATCH* p, REP* r) {
+    SMB_CAND cand[SMB_MAX_CAND];
+    u32 nc, ci, len, hits = 0, blocks = 0, hh;
+    u8* tab = 0;
+    void* unmap = 0;
+    u64 unmap_len = 0, phys = 0, fw_phys = 0;
+    if (!h->count || h->count > 192) return STATUS_INVALID_PARAMETER;
+    if (!h->expect0 || h->table_len < 16 || h->table_len > 0x200000u)
+        return STATUS_INVALID_PARAMETER;
+    len = h->table_len;
+
+    /* Firmware copy first: every reader that maps the table (including a
+     * kernel anti-cheat) sees the edit even before WMI is queried again. */
+    if (find_fw_table(len, &fw_phys)) {
+        u8* t = map_phys_span(fw_phys, len, &unmap, &unmap_len);
+        if (t && *(u64*)t == h->expect0) {
+            hits += patch_table(t, len, p, h->count, &blocks);
+            phys = fw_phys;
+        }
+        if (unmap) { MmUnmapIoSpace(unmap, unmap_len); unmap = 0; }
+    }
+
+    /* Kernel cache: the RSMB query handler copies this to user mode, so the
+     * physical edit alone would leave GetSystemFirmwareTable/WMI unchanged. */
+    nc = find_smbios(cand, SMB_MAX_CAND);
+    for (ci = 0; ci < nc && !tab; ++ci) {
+        if (cand[ci].ptr >= 0xFFFF800000000000ull) {
+            /* Current kernels keep the firmware snapshot in nonpaged pool and
+             * store its virtual address; the table follows a small header. */
+            tab = resolve_cached(cand[ci].ptr, h->expect0, len);
+        } else {
+            u8* t = map_phys_span(cand[ci].ptr, len, &unmap, &unmap_len);
+            if (t && *(u64*)t == h->expect0) tab = t;
+            else if (unmap) { MmUnmapIoSpace(unmap, unmap_len); unmap = 0; }
+        }
+        if (tab) phys = cand[ci].ptr;
+    }
+    if (!tab && scan_phys_ptr(h->expect0, len, &phys)) {
+        u8* t = map_phys_span(phys, len, &unmap, &unmap_len);
+        if (t && *(u64*)t == h->expect0) tab = t;
+        else if (unmap) { MmUnmapIoSpace(unmap, unmap_len); unmap = 0; }
+    }
+    if (tab) hh = patch_table(tab, len, p, h->count, &blocks);
+    else hh = 0;
+    hits += hh;
+    if (unmap) MmUnmapIoSpace(unmap, unmap_len);
+
+    if (!hits && !blocks) { r->stage = ST_SMBIOS_NOP; return STATUS_NOT_FOUND; }
+    if (!hits) { r->stage = ST_SMBIOS_DRIFT; return STATUS_UNSUCCESSFUL; }
+    r->stage = ST_SMBIOS_OK;
+    r->physical = phys ? phys : fw_phys;
+    r->length = len;
+    r->hits = hits;
+    r->blocks = 0;                 /* already-patched aliases are not drift */
+    return STATUS_SUCCESS;
+}
+
+/* ---- disk hook --------------------------------------------------------- */
+static void*    g_disk_file;
+static void*    g_disk_dev;
+static void*    g_disk_top;      /* top-of-stack reference, when we hold one  */
+static void*    g_disk_orig;
+static volatile long g_disk_hooked;
+static volatile long g_disk_armed;
+static u64      g_disk_hits;
+static u64      g_disk_calls;   /* every IRP_MJ_DEVICE_CONTROL through the hook */
+static u64      g_disk_query;   /* calls whose code is the property query     */
+static u64      g_disk_patch;   /* strings actually replaced in a reply       */
+static u64      g_disk_ok;      /* queries that returned success              */
+static u64      g_disk_pend;    /* queries that returned STATUS_PENDING       */
+static u64      g_disk_err;     /* queries that returned an error             */
+static u64      g_disk_done;    /* reply rewrites run from the completion      */
+static RULE     g_rules[16];
+static u32      g_rule_count;
+
+static ntstatus disk_control(void* dev, void* irp);
+static ntstatus disk_done(void* dev, void* irp, void* ctx);
+static void     patch_buf(u8* buf, u32 win);
+static void     unhook_disk(void);
+
+/* First query reply captured after arming, copied into the shared channel on
+ * OP_STAT for the host-side 'dump' action.  Called from the completion routine
+ * before the rewrite, so the blob shows what the storage stack actually
+ * returned (old serial included).  It is recorded unconditionally: a null
+ * buffer or a short window is exactly the information needed when the rewrite
+ * does not fire. */
+static u8  g_dump[256];
+static u32 g_dump_n;
+static u32 g_dump_sticky;
+
+static void capture_dump(const u8* src, u32 hint, u32 prop, ntstatus st) {
+    u32 n = 0, win = 0, i;
+    if (g_dump_sticky) return;
+    *(u32*)(g_dump + 0)  = 0x504D4444u;    /* 'DDMP' */
+    *(u32*)(g_dump + 4)  = (u32)st;
+    *(u32*)(g_dump + 8)  = hint;
+    *(u32*)(g_dump + 12) = hint;           /* returned length is not readable
+                                            * after completion; use the window */
+    *(u32*)(g_dump + 16) = prop;                         /* request property */
+    *(u32*)(g_dump + 20) = 0;              /* system buffer already released */
+    *(u32*)(g_dump + 24) = (u32)(u64)src;
+    if (src) {
+        win = hint;
+        if (win > 0x10000u) win = 0x10000u;
+    }
+    if (src && win >= 36) {
+        *(u32*)(g_dump + 28) = *(u32*)(src + 4);     /* descriptor Size   */
+        *(u32*)(g_dump + 32) = *(u32*)(src + 12);    /* VendorIdOffset    */
+        *(u32*)(g_dump + 36) = *(u32*)(src + 16);    /* ProductIdOffset   */
+        *(u32*)(g_dump + 40) = *(u32*)(src + 20);    /* RevisionOffset    */
+        *(u32*)(g_dump + 44) = *(u32*)(src + 24);    /* SerialNumberOff   */
+        n = win < 128 ? win : 128;
+        for (i = 0; i < n; ++i) g_dump[64 + i] = src[i];
+    }
+    *(u32*)(g_dump + 48) = g_rule_count;
+    *(u32*)(g_dump + 52) = n;
+    *(u32*)(g_dump + 56) = (u32)g_disk_armed;
+    *(u32*)(g_dump + 60) = (u32)g_disk_pend;
+    g_dump_n = 64 + n;
+    /* Prefer StorageDeviceProperty (prop 0); other property ids may overwrite
+     * the blob until one of those arrives. */
+    if (prop == 0) g_dump_sticky = 1;
+}
+
+static int install_disk_hook(void) {
+    USTR name;
+    static const wchar devname[] = L"\\Device\\Harddisk0\\DR0";
+    void* dev = 0;
+    void* top = 0;
+    void* drv;
+    void** slots;
+    ntstatus st;
+    if (g_disk_hooked) return 1;
+    name.Length = (u16)(wlen(devname) * 2);
+    name.MaximumLength = name.Length;
+    name.Buffer = (wchar*)devname;
+    st = IoGetDeviceObjectPointer(&name, 0x80, &g_disk_file, &dev);
+    if (!NT_SUCCESS(st) || !dev) { g_disk_file = 0; return 0; }
+    /* The I/O manager delivers the IRP for \\.\PhysicalDriveN to the topmost
+     * device in the attachment chain.  partmgr and vendor filter drivers
+     * attach above disk.sys's FDO, so hooking the named object's driver
+     * (disk.sys) never sees a single query.  Resolve the top of the chain and
+     * hook that driver object instead. */
+    top = IoGetAttachedDeviceReference(dev);
+    if (top && top != dev) {
+        g_disk_top = top;
+    } else {
+        if (top) ObfDereferenceObject(top);
+        top = dev;
+        g_disk_top = 0;
+    }
+    drv = *(void**)((u8*)top + DEV_DRVOBJ);
+    if (!drv) { unhook_disk(); return 0; }
+    slots = (void**)((u8*)drv + DRV_MAJOR);
+    g_disk_orig = slots[IRP_MJ_DEVICE_CONTROL];
+    if (!g_disk_orig) { unhook_disk(); return 0; }
+    g_disk_dev = top;
+    slots[IRP_MJ_DEVICE_CONTROL] = (void*)disk_control;
+    g_disk_hooked = 1;
+    return 1;
+}
+
+/* An IRP passes this dispatch once per partmgr device it traverses (volume
+ * filter, partition filter, disk filter), because the hook lives on the driver
+ * object.  Only the first call, made with the stack location the I/O manager
+ * created for the top of the chain, may plant a completion routine.  Planting
+ * one at every level stacked the same routine in three frames; the lower copy
+ * ran during partmgr's synchronous forward, completed the packet early and
+ * partmgr completed it again: bugcheck 0x44.
+ *
+ * The topmost frame is valid for both reply shapes:
+ *   - synchronous: the routine runs on partmgr's unwind, before the I/O
+ *     manager copies the system buffer into the caller's buffer;
+ *   - asynchronous: partmgr returns STATUS_PENDING and the routine runs when
+ *     the packet finally completes.
+ * The routine never touches IRP ownership, it only rewrites the reply.  As a
+ * belt-and-braces measure the caller's buffer is also rewritten after a
+ * synchronous return, using values saved before the call: the IRP may already
+ * be freed at that point, so it must not be dereferenced again. */
+static ntstatus disk_control(void* dev, void* irp) {
+    u8* cur = *(u8**)((u8*)irp + IRP_CURSTK);
+    void* orig = g_disk_orig;
+    u8* out = 0;                /* caller's output buffer, saved up front  */
+    u32 outlen = 0;
+    u32 prop = 0xFFFFFFFFu;
+    int target = 0, top = 0;
+    ntstatus st;
+    if (!orig) return STATUS_UNSUCCESSFUL;
+    ++g_disk_calls;
+    if (cur && g_disk_armed == 1) {
+        u32 code = *(u32*)(cur + IOS_PARAMS + IOS_CTLCODE);
+        if (code == IOCTL_STORAGE_QUERY_PROPERTY) {
+            u8* ib = *(u8**)((u8*)irp + IRP_SYSBUF);
+            u32 inlen = *(u32*)(cur + IOS_PARAMS + IOS_INLEN);
+            ++g_disk_query;
+            outlen = *(u32*)(cur + IOS_PARAMS + IOS_OUTLEN);
+            if (ib && inlen >= 4) prop = *(u32*)ib;  /* STORAGE_PROPERTY_ID */
+            out = *(u8**)((u8*)irp + IRP_USERBUF);
+            /* Kernel-issued queries carry a kernel address or no buffer. */
+            if (out && (u64)out >= 0x0000800000000000ull) out = 0;
+            target = 1;
+            /* IopAllocateIrpEx starts CurrentLocation at StackCount + 1 and
+             * every driver hop decrements both, so the topmost dispatch sees
+             * the two values equal. */
+            top = (*(u8*)((u8*)irp + IRP_CURLOC) ==
+                   *(u8*)((u8*)irp + IRP_STACKCNT));
+        }
+    }
+    if (target && top) {
+        /* wdm.h: SL_INVOKE_ON_CANCEL 0x20, ON_SUCCESS 0x40, ON_ERROR 0x80, so
+         * 0xE0 asks to be called in every case.  Control is overwritten, not
+         * OR'd, so no stale flag survives.  Context carries OutputBufferLength
+         * and the property id.  The routine never completes the IRP. */
+        *(void**)(cur + IOS_COMPL) = (void*)disk_done;
+        *(void**)(cur + IOS_COMPCTX) =
+            (void*)((u64)outlen | ((u64)prop << 32));
+        *(u8*)(cur + IOS_CONTROL) = 0xE0;
+    }
+    st = ((ntstatus(*)(void*, void*))orig)(dev, irp);
+    if (!target || !top) return st;
+    if (st == (ntstatus)0x103 /* STATUS_PENDING */) {
+        /* The completion routine owns the reply now.  Do not touch any IRP
+         * field: on another CPU it may already be completing. */
+        ++g_disk_pend;
+        return st;
+    }
+    if (NT_SUCCESS(st) || st == (ntstatus)0x80000005) ++g_disk_ok;
+    else ++g_disk_err;
+    if (out && outlen >= 36 && outlen <= 0x10000u) patch_buf(out, outlen);
+    return st;
+}
+
+static u32 find_replace(u8* buf, u32 size, const u8* old, u32 n, const u8* newb) {
+    u32 i = 0, hits = 0;
+    if (!n || n > size) return 0;
+    while (i + n <= size) {
+        if (eq(buf + i, old, n)) {
+            copy(buf + i, newb, n);
+            ++hits;
+            i += n;
+        } else {
+            ++i;
+        }
+    }
+    return hits;
+}
+
+static void patch_buf(u8* buf, u32 win) {
+    u32 size, poff, roff, soff, i;
+    if (!buf || win < 36 || win > 0x10000u) return;
+
+    /* Fast path when the reply really is a STORAGE_DEVICE_DESCRIPTOR: Size at
+     * 4; VendorIdOffset 12, ProductIdOffset 16, ProductRevisionOffset 20,
+     * SerialNumberOffset 24.  Offsets are checked with subtraction. */
+    size = *(u32*)(buf + 4);
+    if (size >= 36 && size <= win) {
+        poff = *(u32*)(buf + 16);
+        roff = *(u32*)(buf + 20);
+        soff = *(u32*)(buf + 24);
+        for (i = 0; i < g_rule_count; ++i) {
+            RULE* r = &g_rules[i];
+            if (r->serial_len && soff < size &&
+                r->serial_len <= size - soff &&
+                eq(buf + soff, r->old_serial, r->serial_len)) {
+                copy(buf + soff, r->new_serial, r->serial_len);
+                ++g_disk_hits;
+                ++g_disk_patch;
+            }
+            if (r->model_len && poff < size &&
+                r->model_len <= size - poff &&
+                eq(buf + poff, r->old_model, r->model_len)) {
+                copy(buf + poff, r->new_model, r->model_len);
+                ++g_disk_hits;
+                ++g_disk_patch;
+            }
+            if (r->rev_len && roff < size &&
+                r->rev_len <= size - roff &&
+                eq(buf + roff, r->old_rev, r->rev_len)) {
+                copy(buf + roff, r->new_rev, r->rev_len);
+                ++g_disk_hits;
+                ++g_disk_patch;
+            }
+        }
+    }
+
+    /* Exact same-length search over the whole bounded window.  This does not
+     * depend on any header layout, so it works when the offsets are zero or the
+     * reply is not the plain descriptor.  Where the pass above already wrote,
+     * the old bytes are gone, so nothing is counted twice. */
+    for (i = 0; i < g_rule_count; ++i) {
+        RULE* r = &g_rules[i];
+        u32 h = 0;
+        if (r->serial_len)
+            h += find_replace(buf, win, r->old_serial, r->serial_len,
+                              r->new_serial);
+        if (r->model_len)
+            h += find_replace(buf, win, r->old_model, r->model_len,
+                              r->new_model);
+        if (r->rev_len)
+            h += find_replace(buf, win, r->old_rev, r->rev_len,
+                              r->new_rev);
+        g_disk_hits += h;
+        g_disk_patch += h;
+    }
+}
+
+/* Runs on the I/O manager's unwind, still inside IoCompleteRequest, so the
+ * system buffer holds the reply and has not been handed to the caller yet.
+ * Only one instance is ever installed per IRP, in the topmost stack location.
+ * The routine must not complete the IRP: returning STATUS_SUCCESS hands it
+ * back to the I/O manager, which finishes the job exactly once. */
+static ntstatus disk_done(void* dev, void* irp, void* ctx) {
+    u64 v = (u64)ctx;
+    u32 hint = (u32)v;              /* OutputBufferLength from dispatch      */
+    u32 prop = (u32)(v >> 32);      /* STORAGE_PROPERTY_ID from the request  */
+    u8* buf;
+    u32 info;
+    ntstatus st;
+    (void)dev;
+    ++g_disk_done;
+    if (g_disk_armed != 1) return STATUS_SUCCESS;
+    st = *(ntstatus*)((u8*)irp + IRP_STATUS);
+    if (st < 0 && st != (ntstatus)0x80000005 /* STATUS_BUFFER_OVERFLOW */)
+        return STATUS_SUCCESS;
+    buf = *(u8**)((u8*)irp + IRP_SYSBUF);
+    info = *(u32*)((u8*)irp + IRP_INFO);
+    if (!buf) return STATUS_SUCCESS;
+    /* ctx is trusted only if it still carries the window we stored; a driver
+     * in between may reuse its frame's Context, so fall back to the returned
+     * length and refuse anything that is not a plausible descriptor window. */
+    if (hint < 36 || hint > 0x10000u) hint = info;
+    if (hint < 36 || hint > 0x10000u) return STATUS_SUCCESS;
+    if (info && info < hint) hint = info;
+    capture_dump(buf, hint, prop, st);   /* before the rewrite */
+    patch_buf(buf, hint);
+    return STATUS_SUCCESS;
+}
+
+static void unhook_disk(void) {
+    g_disk_armed = 0;
+    g_rule_count = 0;
+    if (g_disk_hooked && g_disk_dev) {
+        void* drv = *(void**)((u8*)g_disk_dev + DEV_DRVOBJ);
+        if (drv) {
+            void** slot = &((void**)((u8*)drv + DRV_MAJOR))[IRP_MJ_DEVICE_CONTROL];
+            /* Only put the real dispatch back if our hook is still the one
+             * installed.  A newer driver instance may have chained over us;
+             * restoring in that case would delete its hook and leave the
+             * stale layer underneath. */
+            if (*slot == (void*)disk_control) *slot = g_disk_orig;
+        }
+    }
+    if (g_disk_file) ObfDereferenceObject(g_disk_file);
+    if (g_disk_top) ObfDereferenceObject(g_disk_top);
+    g_disk_file = 0;
+    g_disk_dev = 0;
+    g_disk_top = 0;
+    g_disk_orig = 0;
+    g_disk_hooked = 0;
+}
+
+/* ---- TPM hook ---------------------------------------------------------- */
+/* tbs.dll submits the caller's TPM2 command buffer verbatim through
+ * IOCTL 0x22C014 (METHOD_BUFFERED) and receives the TPM2 response in the same
+ * system buffer.  The hook rewrites two reply shapes:
+ *
+ *   0x17A TPM2_GetCapability - the TPML_TAGGED_TPM_PROPERTY list, so the
+ *          manufacturer, vendor strings and firmware versions differ;
+ *   0x173 TPM2_ReadPublic    - the endorsement key's public area, plus the
+ *          Name/qualifiedName that are a hash of it.
+ *
+ * Only the persistent EK handles are touched, so EAC's own loaded keys and the
+ * platform quote key keep working. */
+
+static void*    g_tpm_file;
+static void*    g_tpm_dev;
+static void*    g_tpm_orig;
+static volatile long g_tpm_hooked;
+static volatile long g_tpm_armed;
+static u64      g_tpm_hits;
+static TPM_HDR  g_tpm;
+
+long _InterlockedCompareExchange(volatile long* dest, long exch, long comp);
+long _InterlockedExchange(volatile long* dest, long value);
+#pragma intrinsic(_InterlockedCompareExchange, _InterlockedExchange)
+
+typedef struct { void* out; u32 cmd, handle, outmax, cap; } TPM_CTX;
+static TPM_CTX g_tctx[8];
+static volatile long g_tctx_busy[8];
+
+static TPM_CTX* tctx_claim(void) {
+    u32 i;
+    for (i = 0; i < 8; ++i)
+        if (_InterlockedCompareExchange(&g_tctx_busy[i], 1, 0) == 0)
+            return &g_tctx[i];
+    return 0;
+}
+static void tctx_release(TPM_CTX* c) {
+    u32 i = (u32)(c - g_tctx);
+    c->out = 0;
+    _InterlockedExchange(&g_tctx_busy[i], 0);
+}
+
+static ntstatus tpm_control(void* dev, void* irp);
+
+static int install_tpm_hook(void) {
+    USTR name;
+    static const wchar devname[] = L"\\??\\TPM";
+    void* dev = 0;
+    void* drv;
+    void** slots;
+    ntstatus st;
+    if (g_tpm_hooked) return 1;
+    name.Length = (u16)(wlen(devname) * 2);
+    name.MaximumLength = name.Length;
+    name.Buffer = (wchar*)devname;
+    st = IoGetDeviceObjectPointer(&name, 0x80, &g_tpm_file, &dev);
+    if (!NT_SUCCESS(st) || !dev) { g_tpm_file = 0; return 0; }
+    drv = *(void**)((u8*)dev + DEV_DRVOBJ);
+    if (!drv) { ObfDereferenceObject(g_tpm_file); g_tpm_file = 0; return 0; }
+    slots = (void**)((u8*)drv + DRV_MAJOR);
+    g_tpm_orig = slots[IRP_MJ_DEVICE_CONTROL];
+    if (!g_tpm_orig) { ObfDereferenceObject(g_tpm_file); g_tpm_file = 0; return 0; }
+    g_tpm_dev = dev;
+    slots[IRP_MJ_DEVICE_CONTROL] = (void*)tpm_control;
+    g_tpm_hooked = 1;
+    return 1;
+}
+
+static void unhook_tpm(void) {
+    g_tpm_armed = 0;
+    if (g_tpm_hooked && g_tpm_dev) {
+        void* drv = *(void**)((u8*)g_tpm_dev + DEV_DRVOBJ);
+        if (drv) {
+            void** slot = &((void**)((u8*)drv + DRV_MAJOR))[IRP_MJ_DEVICE_CONTROL];
+            if (*slot == (void*)tpm_control) *slot = g_tpm_orig;
+        }
+    }
+    if (g_tpm_file) ObfDereferenceObject(g_tpm_file);
+    g_tpm_file = 0;
+    g_tpm_dev = 0;
+    g_tpm_orig = 0;
+    g_tpm_hooked = 0;
+}
+
+static u16 be16(const u8* p) { return (u16)(((u16)p[0] << 8) | p[1]); }
+static u32 be32(const u8* p) {
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
+}
+static void put_be32(u8* p, u32 v) {
+    p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16);
+    p[2] = (u8)(v >> 8);  p[3] = (u8)v;
+}
+
+/* ---- SHA-256 (Name = Hash(publicArea)) --------------------------------- */
+typedef struct { u32 h[8]; u8 buf[64]; u32 n; u64 total; } SHA_CTX;
+static const u32 K256[64] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
+static u32 ror32(u32 x, u32 n) { return (x >> n) | (x << (32 - n)); }
+static void sha_block(SHA_CTX* c, const u8* p) {
+    u32 w[64], i, a, b, d, e, f, g, hh, cc;
+    for (i = 0; i < 16; ++i) w[i] = be32(p + i * 4);
+    for (i = 16; i < 64; ++i) {
+        u32 s0 = ror32(w[i - 15], 7) ^ ror32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        u32 s1 = ror32(w[i - 2], 17) ^ ror32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    a = c->h[0]; b = c->h[1]; cc = c->h[2]; d = c->h[3];
+    e = c->h[4]; f = c->h[5]; g = c->h[6]; hh = c->h[7];
+    for (i = 0; i < 64; ++i) {
+        u32 S1 = ror32(e, 6) ^ ror32(e, 11) ^ ror32(e, 25);
+        u32 ch = (e & f) ^ (~e & g);
+        u32 t1 = hh + S1 + ch + K256[i] + w[i];
+        u32 S0 = ror32(a, 2) ^ ror32(a, 13) ^ ror32(a, 22);
+        u32 maj = (a & b) ^ (a & cc) ^ (b & cc);
+        u32 t2 = S0 + maj;
+        hh = g; g = f; f = e; e = d + t1;
+        d = cc; cc = b; b = a; a = t1 + t2;
+    }
+    c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d;
+    c->h[4] += e; c->h[5] += f; c->h[6] += g; c->h[7] += hh;
+}
+static void sha_update(SHA_CTX* c, const u8* p, u32 n) {
+    c->total += n;
+    while (n) {
+        u32 take = 64 - c->n;
+        if (take > n) take = n;
+        copy(c->buf + c->n, p, take);
+        c->n += take; p += take; n -= take;
+        if (c->n == 64) { sha_block(c, c->buf); c->n = 0; }
+    }
+}
+static void sha_final(SHA_CTX* c, u8 out[32]) {
+    u64 bits = c->total * 8;
+    u8 pad = 0x80, z = 0, lb[8];
+    u32 i;
+    sha_update(c, &pad, 1);
+    while (c->n != 56) sha_update(c, &z, 1);
+    for (i = 0; i < 8; ++i) lb[i] = (u8)(bits >> (56 - 8 * i));
+    sha_update(c, lb, 8);
+    for (i = 0; i < 8; ++i) put_be32(out + i * 4, c->h[i]);
+}
+static void sha256(const u8* p, u32 n, u8 out[32]) {
+    SHA_CTX c;
+    c.h[0] = 0x6a09e667u; c.h[1] = 0xbb67ae85u;
+    c.h[2] = 0x3c6ef372u; c.h[3] = 0xa54ff53au;
+    c.h[4] = 0x510e527fu; c.h[5] = 0x9b05688cu;
+    c.h[6] = 0x1f83d9abu; c.h[7] = 0x5be0cd19u;
+    c.n = 0; c.total = 0;
+    sha_update(&c, p, n);
+    sha_final(&c, out);
+}
+
+/* ---- response rewriting ------------------------------------------------ */
+static u32 resp_off(const u8* buf, u32 outlen) {
+    u32 k;
+    if (!buf || outlen < 10) return 0xFFFFFFFFu;
+    for (k = 0; k + 10 <= outlen && k <= 64; ++k) {
+        if (buf[k] == 0x80 && (buf[k + 1] == 0x01 || buf[k + 1] == 0x02)) {
+            u32 sz = be32(buf + k + 2);
+            if (sz >= 10 && sz <= outlen - k) return k;
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+
+static u32 patch_caps(const TPM_HDR* t, u8* p, u32 left) {
+    u32 count, i, n = 0;
+    if (left < 5) return 0;
+    ++p; --left;                        /* moreData */
+    count = be32(p); p += 4; left -= 4;
+    if (count > 64) return 0;
+    for (i = 0; i < count && left >= 8; ++i, p += 8, left -= 8) {
+        u32 prop = be32(p), v;
+        switch (prop) {
+        case 0x00000105u: v = t->manufacturer; break;
+        case 0x00000106u: v = t->vendor1; break;
+        case 0x00000107u: v = t->vendor2; break;
+        case 0x00000108u: v = t->vendor3; break;
+        case 0x00000109u: v = t->vendor4; break;
+        case 0x0000010Bu: v = t->fw1; break;
+        case 0x0000010Cu: v = t->fw2; break;
+        default: continue;
+        }
+        /* zero means "leave this property exactly as the hardware reported
+         * it", so a vector can rotate one field without touching the rest. */
+        if (!v) continue;
+        put_be32(p + 4, v);
+        ++n;
+    }
+    return n;
+}
+
+static u32 patch_public(const TPM_HDR* t, u32 handle, u8* b, u32 avail) {
+    u32 plen, pol, uo, navail, nlen;
+    u8 dig[32], qd[32], tmp[36];
+    u8* area;
+    if (handle != 0x81010001u && handle != 0x81010002u && handle != 0x81010003u)
+        return 0;
+    if (avail < 4) return 0;
+    plen = be16(b);
+    if (plen < 10 || 2 + plen > avail) return 0;
+    area = b + 2;
+    if (be16(area) == 0x0001u && (t->ek_type & 1)) {
+        pol = be16(area + 8);
+        uo = 10 + pol + 16;              /* TPMS_RSA_PARMS is 16 bytes */
+        if (uo + 258 > plen) return 0;
+        if (be16(area + uo) != 256) return 0;
+        copy(area + uo + 2, t->ek_modulus, 256);
+    } else if (be16(area) == 0x0023u && (t->ek_type & 2)) {
+        pol = be16(area + 8);
+        uo = 10 + pol + 16;              /* TPMS_ECC_PARMS is 16 bytes */
+        if (uo + 68 > plen) return 0;
+        if (be16(area + uo) != 32 || be16(area + uo + 34) != 32) return 0;
+        copy(area + uo + 2, t->ek_ecc_x, 32);
+        copy(area + uo + 36, t->ek_ecc_y, 32);
+    } else {
+        return 0;
+    }
+    sha256(area, plen, dig);
+    navail = avail - 2 - plen;
+    if (navail < 2) return 1;
+    {
+        u8* nm = area + plen;
+        nlen = be16(nm);
+        if (nlen == 32 && navail >= 34) copy(nm + 2, dig, 32);
+        {
+            u8* qn = nm + 2 + nlen;
+            u32 qavail = navail - 2 - nlen;
+            if (qavail >= 2) {
+                u32 qlen = be16(qn);
+                if (qlen == 32 && qavail >= 34) {
+                    put_be32(tmp, handle);
+                    copy(tmp + 4, dig, 32);
+                    sha256(tmp, 36, qd);
+                    copy(qn + 2, qd, 32);
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+static u32 tpm_patch(const TPM_HDR* t, u32 cmd, u32 handle, u32 cap, u8* buf, u32 outlen) {
+    u32 k = resp_off(buf, outlen);
+    u8* base;
+    u32 avail;
+    if (k == 0xFFFFFFFFu) return 0;
+    base = buf + k + 10;
+    avail = be32(buf + k + 2) - 10;
+    if (buf[k + 1] == 0x02) {            /* TPM_ST_SESSIONS: parameterSize */
+        u32 psz;
+        if (avail < 4) return 0;
+        psz = be32(base);
+        base += 4; avail -= 4;
+        if (psz < avail) avail = psz;
+    }
+    if (cmd == 0x0000017Au && (t->flags & 1) && cap == 0x00000006u)
+        return patch_caps(t, base, avail);
+    if (cmd == 0x00000173u && (t->flags & 2)) return patch_public(t, handle, base, avail);
+    return 0;
+}
+
+static int find_cmd(const u8* buf, u32 inlen, u32* out_off) {
+    u32 off, limit = inlen;
+    if (!buf || inlen < 10) return 0;
+    if (limit > 64) limit = 64;
+    for (off = 0; off + 10 <= limit; ++off) {
+        u32 sz, cmd;
+        if (buf[off] != 0x80) continue;
+        if (buf[off + 1] != 0x01 && buf[off + 1] != 0x02) continue;
+        sz = be32(buf + off + 2);
+        if (sz < 10 || sz > inlen - off) continue;
+        cmd = be32(buf + off + 6);
+        if (cmd < 0x0000011Fu || cmd > 0x000002FFu) continue;
+        *out_off = off;
+        return 1;
+    }
+    return 0;
+}
+
+/* The reply is rewritten in the caller's buffer after the dispatch returns:
+ * IOCTL_TPM_SUBMIT is METHOD_BUFFERED, TBS completes the request before
+ * returning, and the IRP plus its system buffer are gone by then.  Reading or
+ * writing through the IRP at this point is a use-after-free. */
+static void tpm_apply(u32 cmd, u32 handle, u32 cap, u8* out, u32 outmax) {
+    u32 outlen = outmax;
+    if (outlen > 0x10000u) outlen = 0x10000u;
+    if (!out || outlen < 10) return;
+    if (tpm_patch(&g_tpm, cmd, handle, cap, out, outlen)) ++g_tpm_hits;
+}
+
+static ntstatus tpm_control(void* dev, void* irp) {
+    u8* cur = *(u8**)((u8*)irp + IRP_CURSTK);
+    void* orig = g_tpm_orig;
+    TPM_CTX* ctx = 0;
+    ntstatus st;
+    if (!orig) return STATUS_UNSUCCESSFUL;
+    if (cur && g_tpm_armed == 1) {
+        u32 code = *(u32*)(cur + IOS_PARAMS + IOS_CTLCODE);
+        if (code == IOCTL_TPM_SUBMIT) {
+            u8* buf = *(u8**)((u8*)irp + IRP_SYSBUF);
+            u32 inlen = *(u32*)(cur + IOS_PARAMS + IOS_INLEN);
+            u32 outmax = *(u32*)(cur + IOS_PARAMS + IOS_OUTLEN);
+            u8* out = *(u8**)((u8*)irp + IRP_USERBUF);
+            u32 off;
+            if (out && (u64)out >= 0x0000800000000000ull) out = 0;
+            if (buf && out && find_cmd(buf, inlen, &off)) {
+                u32 cmd = be32(buf + off + 6);
+                u32 handle = 0, cap = 0;
+                if (cmd == 0x00000173u && off + 14 <= inlen)
+                    handle = be32(buf + off + 10);
+                if (cmd == 0x0000017Au && off + 14 <= inlen)
+                    cap = be32(buf + off + 10);
+                ctx = tctx_claim();
+                if (ctx) {
+                    ctx->out = out;
+                    ctx->cmd = cmd;
+                    ctx->handle = handle;
+                    ctx->outmax = outmax;
+                    ctx->cap = cap;
+                }
+            }
+        }
+    }
+    st = ((ntstatus(*)(void*, void*))orig)(dev, irp);
+    /* TBS submits the command synchronously and the I/O manager has already
+     * copied the reply into the caller's buffer; only that buffer is touched.
+     * No completion routine is installed, so IRP ownership stays with TBS. */
+    if (ctx) {
+        if (st != (ntstatus)0x103 /* STATUS_PENDING */ &&
+            NT_SUCCESS(st) && g_tpm_armed == 1)
+            tpm_apply(ctx->cmd, ctx->handle, ctx->cap, (u8*)ctx->out, ctx->outmax);
+        tctx_release(ctx);
+    }
+    return st;
+}
+
+static void write_reply(const REP* r) {
+    volatile u8* rep = (volatile u8*)ch(OFF_REP);
+    u32 i;
+    if (!rep) return;
+    /* Retract the previous reply first, so a caller waiting on a new sequence
+     * cannot observe the old magic with half-written fields. */
+    *(volatile u32*)rep = 0;
+    _ReadWriteBarrier();
+    for (i = 4; i < sizeof *r; ++i) rep[i] = ((const u8*)r)[i];
+    _ReadWriteBarrier();
+    *(volatile u32*)rep = r->magic;
+}
+
+/* ---- worker ------------------------------------------------------------ */
+static int worker_step(void) {
+    REQ q;
+    REP r;
+    u32 gen;
+    if (g_stop) return 1;
+    if (!g_view) {
+        if (channel_open()) {
+            volatile u32* g = (volatile u32*)ch(OFF_GEN);
+            g_gen = *g + 1;
+            *g = g_gen;
+            g_idle = 0;
+        } else {
+            return 0;
+        }
+    }
+    {
+        volatile u32* g = (volatile u32*)ch(OFF_GEN);
+        volatile u8* req = (volatile u8*)ch(OFF_REQ);
+        if (!g || !req) return 0;
+        gen = *g;
+        if (gen && gen > g_gen) {
+            /* A newer instance took over the channel.  Remove our hooks so
+             * they do not keep rewriting I/O behind its back: returning 1
+             * stops this instance permanently, and a leftover hook would
+             * otherwise clobber the newer instance's rewrite on completion. */
+            if (g_disk_hooked) unhook_disk();
+            if (g_tpm_hooked) unhook_tpm();
+            return 1;
+        }
+        zero(&q, sizeof q);
+        {
+            u32 i;
+            for (i = 0; i < sizeof q; ++i) ((u8*)&q)[i] = req[i];
+        }
+        /* The caller waits for its own reply before sending the next request,
+         * so a repeated sequence is a fresh request, not a replay.  Filtering
+         * on g_last_seq would silently drop the first request of a process
+         * whose seeded sequence happened to match the previous one. */
+        if (q.magic != req_magic() || !q.seq) {
+            if (++g_idle >= IDLE_CLOSE_LOOPS) { channel_close(); g_idle = 0; }
+            return 0;
+        }
+        g_last_seq = q.seq;
+        /* Consume the request so the next timer tick does not re-run it while
+         * the caller is still reading the reply.  It also means a new process
+         * can reuse any sequence without being filtered as a duplicate. */
+        *(volatile u32*)req = 0;
+        g_idle = 0;
+    }
+
+    zero(&r, sizeof r);
+    r.seq = q.seq;
+    r.status = STATUS_SUCCESS;
+
+    if (!caller_admin(q.pid)) {
+        r.status = STATUS_ACCESS_DENIED;
+        r.stage = ST_DISK_NOADM;
+        goto reply;
+    }
+
+    if (q.op == OP_PING) {
+        r.stage = ST_PING;
+        r.hits = g_gen;
+        r.reserved = PROTO;
+    } else if (q.op == OP_SMBIOS) {
+        u8* data = (u8*)ch(OFF_DATA);
+        SMB_HDR h;
+        PATCH* p;
+        if (!data || q.a < sizeof h) {
+            r.status = STATUS_INVALID_PARAMETER; r.stage = ST_BAD;
+            goto reply;
+        }
+        zero(&h, sizeof h);
+        {
+            u32 i;
+            for (i = 0; i < sizeof h; ++i) ((u8*)&h)[i] = data[i];
+        }
+        if (h.count > 192 || q.a < sizeof h + (u64)h.count * sizeof(PATCH)) {
+            r.status = STATUS_INVALID_PARAMETER; r.stage = ST_BAD;
+            goto reply;
+        }
+        p = (PATCH*)ExAllocatePoolWithTag(POOL_NX, (u64)h.count * sizeof(PATCH) + 8, g_tag);
+        if (!p) { r.status = STATUS_INSUFFICIENT_RESOURCES; goto reply; }
+        zero(p, h.count * sizeof(PATCH) + 8);
+        {
+            u32 i;
+            const volatile u8* src = data + sizeof h;
+            for (i = 0; i < h.count * sizeof(PATCH); ++i) ((u8*)p)[i] = src[i];
+        }
+        r.status = do_smbios(&h, p, &r);
+        ExFreePoolWithTag(p, g_tag);
+    } else if (q.op == OP_DISK) {
+        u8* data = (u8*)ch(OFF_DATA);
+        DISK_HDR h;
+        if (!data || q.a < sizeof h) {
+            r.status = STATUS_INVALID_PARAMETER; r.stage = ST_BAD;
+            goto reply;
+        }
+        zero(&h, sizeof h);
+        {
+            u32 i;
+            for (i = 0; i < sizeof h; ++i) ((u8*)&h)[i] = data[i];
+        }
+        if (h.count > 16 || q.a < sizeof h + (u64)h.count * sizeof(RULE)) {
+            r.status = STATUS_INVALID_PARAMETER; r.stage = ST_BAD;
+            goto reply;
+        }
+        if (h.enabled) {
+            if (!install_disk_hook()) {
+                r.status = STATUS_NOT_FOUND; r.stage = ST_DISK_NODRV;
+                goto reply;
+            }
+            g_disk_armed = 0;
+            zero(g_rules, sizeof g_rules);
+            {
+                u32 i;
+                const volatile u8* src = data + sizeof h;
+                for (i = 0; i < h.count * sizeof(RULE); ++i) ((u8*)g_rules)[i] = src[i];
+            }
+            g_rule_count = h.count;
+            g_disk_armed = 1;
+            g_dump_n = 0;
+            g_dump_sticky = 0;
+            r.stage = ST_DISK_OK;
+            r.hits = g_disk_hits;
+        } else {
+            unhook_disk();
+            g_dump_n = 0;
+            g_dump_sticky = 0;
+            r.stage = ST_DISK_OK;
+            r.hits = g_disk_hits;
+        }
+    } else if (q.op == OP_TPM) {
+        u8* data = (u8*)ch(OFF_DATA);
+        TPM_HDR h;
+        if (!data || q.a < sizeof h) {
+            r.status = STATUS_INVALID_PARAMETER; r.stage = ST_BAD;
+            goto reply;
+        }
+        zero(&h, sizeof h);
+        {
+            u32 i;
+            for (i = 0; i < sizeof h; ++i) ((u8*)&h)[i] = data[i];
+        }
+        if (h.enabled) {
+            if (!install_tpm_hook()) {
+                r.status = STATUS_NOT_FOUND; r.stage = ST_TPM_NODRV;
+                goto reply;
+            }
+            g_tpm_armed = 0;
+            g_tpm = h;
+            g_tpm_armed = 1;
+            r.stage = ST_TPM_OK;
+        } else {
+            unhook_tpm();
+            r.stage = ST_TPM_OK;
+        }
+        r.hits = g_tpm_hits;
+    } else if (q.op == OP_STAT) {
+        /* Diagnostics: how much of the disk path the hook actually sees.
+         * length = every device control through the hook, physical = the
+         * subset carrying IOCTL_STORAGE_QUERY_PROPERTY, blocks = strings
+         * replaced, hits = (pending << 32) | ok, reserved = armed | err << 8.
+         * The captured reply blob is mirrored to the data area for 'dump'. */
+        u8* dst = (u8*)ch(OFF_DATA + 0x800u);
+        r.stage = ST_DISK_OK;
+        r.hits = ((u64)g_disk_pend << 32) | (g_disk_ok & 0xFFFFFFFFu);
+        r.blocks = g_disk_patch;
+        r.physical = g_disk_query;
+        r.length = (u32)g_disk_calls;
+        r.reserved = (u32)g_disk_armed | ((u32)g_disk_err << 8);
+        r.done = (u32)g_disk_done;
+        if (dst) {
+            u32 n = g_dump_n;
+            if (n > sizeof g_dump) n = sizeof g_dump;
+            *(u32*)dst = n;
+            {
+                u32 i;
+                for (i = 0; i < n; ++i) dst[4 + i] = g_dump[i];
+            }
+        }
+    } else if (q.op == OP_STOP) {
+        unhook_disk();
+        unhook_tpm();
+        r.stage = 0x51;
+        r.magic = rep_magic();
+        write_reply(&r);
+        return 1;
+    } else {
+        r.status = STATUS_INVALID_PARAMETER;
+        r.stage = ST_BAD;
+    }
+
+reply:
+    r.magic = rep_magic();
+    write_reply(&r);
+    return 0;
+}
+
+static void arm_timer(long ms) {
+    KeSetTimer(g_timer, (u64)(-10000LL * (long long)ms), g_dpc);
+}
+static void timer_dpc(void* dpc, void* ctx, void* a1, void* a2) {
+    (void)dpc; (void)ctx; (void)a1; (void)a2;
+    if (g_stop) return;
+    g_queued = 1;
+    ExQueueWorkItem(&g_work, 1);
+}
+static void work_routine(void* param) {
+    (void)param;
+    g_queued = 0;
+    if (g_stop) return;
+    g_in_work = 1;
+    if (worker_step()) {
+        g_stop = 1;
+        channel_close();
+        g_in_work = 0;
+        return;
+    }
+    if (g_stop) { g_in_work = 0; return; }
+    arm_timer(g_view ? 10 : 50);
+    g_in_work = 0;
+}
+static void driver_unload(void* driverObject) {
+    long long pause;
+    int i;
+    (void)driverObject;
+    g_stop = 1;
+    for (i = 0; i < 100 && g_in_work; ++i) {
+        pause = -10000LL;
+        KeDelayExecutionThread(0, 0, &pause);
+    }
+    KeCancelTimer(g_timer);
+    KeFlushQueuedDpcs();
+    for (i = 0; i < 100 && g_queued; ++i) {
+        pause = -10000LL;
+        KeDelayExecutionThread(0, 0, &pause);
+    }
+    if (g_disk_hooked && g_disk_dev) {
+        unhook_disk();
+    }
+    if (g_tpm_hooked) {
+        unhook_tpm();
+    }
+    channel_close();
+}
+
+ntstatus DriverEntry(void* driverObject, void* registryPath) {
+    (void)registryPath;
+    if (_sp_reloc_anchor == 0) return STATUS_UNSUCCESSFUL;
+    g_stop = 0; g_in_work = 0; g_queued = 0;
+    g_view = 0; g_handle = 0; g_gen = 0; g_last_seq = 0; g_idle = 0;
+    g_tag = make_tag();
+    g_disk_hooked = 0; g_disk_armed = 0; g_rule_count = 0;
+    g_disk_file = 0; g_disk_dev = 0; g_disk_orig = 0; g_disk_hits = 0;
+    zero(g_rules, sizeof g_rules);
+    g_tpm_hooked = 0; g_tpm_armed = 0; g_tpm_hits = 0;
+    g_tpm_file = 0; g_tpm_dev = 0; g_tpm_orig = 0;
+    zero(&g_tpm, sizeof g_tpm);
+    {
+        u32 i;
+        for (i = 0; i < 8; ++i) { g_tctx_busy[i] = 0; g_tctx[i].out = 0; }
+    }
+    if (driverObject)
+        *(void**)((u8*)driverObject + DRV_UNLOAD) = (void*)driver_unload;
+
+    zero(&g_work, sizeof g_work);
+    g_work.WorkerRoutine = work_routine;
+    g_work.Parameter = 0;
+    zero(g_timer, sizeof g_timer);
+    zero(g_dpc, sizeof g_dpc);
+    KeInitializeTimer(g_timer);
+    KeInitializeDpc(g_dpc, (void*)timer_dpc, 0);
+    arm_timer(200);
+    return STATUS_SUCCESS;
+}
