@@ -16,6 +16,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 #include "rr_cham_types.h"
 
 #ifdef __cplusplus
@@ -70,6 +71,33 @@ static inline int rr_relationship_allowed(unsigned flags, int clan, int police, 
     return (flags & ~allowed) == 0;
 }
 
+/* Classify a resolved head-to-feet span. Only real rig points may be passed:
+ * the head estimate built from the replicated transform cannot prove that a
+ * body is flat. Returns 1 for a body on the ground, 0 for an upright one and
+ * -1 when the span is unusable. The stance is presentation data now; the aim
+ * and trigger filters use the replicated down state instead, so a car-hit
+ * ragdoll stays targetable. A crouched body stays well above the 0.55 m
+ * limit, so crouching is not shown as lying down. */
+static inline int rr_prone_from_span(float head_y, float feet_y) {
+    if (!isfinite(head_y) || !isfinite(feet_y)) return -1;
+    const float span = head_y - feet_y;
+    if (span <= 0.05f || span > 3.0f) return -1;
+    return span < 0.55f ? 1 : 0;
+}
+
+/* Evidence behind RR_PLAYER.knocked. The first four bits are the positive
+ * down sources; the timestamp bits record which replicated timer was in its
+ * window. RR_DOWN_SRC_KNOCKDOWN_TS is the knockdown/ragdoll window and makes
+ * a body a down target exactly like the knockout window (a body on the ground
+ * is what "ignore downed players" means). */
+#define RR_DOWN_SRC_PHASE_ID       0x01u
+#define RR_DOWN_SRC_PHASE_INDEX    0x02u
+#define RR_DOWN_SRC_MODEL          0x04u
+#define RR_DOWN_SRC_KO_TS          0x08u
+#define RR_DOWN_SRC_REVIVE_TS      0x10u
+#define RR_DOWN_SRC_KNOCKDOWN_TS   0x20u
+#define RR_DOWN_SRC_ANIM           0x40u
+
 typedef struct RR_PLAYER {
     float    bone[RR_MAX_BONES][3];  /* reconstructed skeleton joints, world space */
     int      nbones;
@@ -114,8 +142,11 @@ typedef struct RR_PLAYER {
     int      is_npc;
     int      armor;                /* -1 unknown, 0 none, 1 has armour       */
     int      crouch;               /* -1 unknown, 0 standing, 1 crouched     */
-    int      prone;                /* 1 = on the ground or knocked out       */
-    int      knocked;              /* 1 = KnockoutPhase is KnockedOut        */
+    int      prone;                /* 1 = rig is flat (observational only)  */
+    int      knocked;              /* 1 = a replicated down state is active */
+    unsigned knocked_src;          /* RR_DOWN_SRC_* evidence behind knocked */
+    int      knocked_state;        /* -1 unknown, 0 not down, 1 down        */
+    int64_t  ko_end, rv_end, kd_end; /* raw replicated end timestamps (ms)  */
     char     role[20];             /* PlayerRoleDescription.Name            */
     char     weapon[20];           /* WeaponDescription.Name (dp9_m1, ...)   */
     char     name[RR_NAME_MAX];
@@ -138,6 +169,21 @@ typedef struct RR_CAMERA {
     float fov;                     /* degrees                               */
     int   valid;
     uint64_t model_source;         /* camera model used for this snapshot   */
+    /* Projection detail. The rendered image comes from the Cinemachine output
+     * camera, so a valid brain state supplies the pose and the lens; the
+     * BattleCameraModel fields stay available as the fallback and as the
+     * reference the diagnostic compares against. */
+    float lens_shift_x, lens_shift_y;   /* Cinemachine LensSettings.LensShift */
+    float dutch;                        /* LensSettings.Dutch, degrees        */
+    int   gate_fit, sensor_w, sensor_h; /* GateFit / sensor size, diag only   */
+    int   pose_source;             /* 0 = camera model, 1 = brain state     */
+    int   fov_source;              /* 0 = fallback, 1 = Cinemachine lens    */
+    int   brain_err;               /* last read_brain_camera failure code   */
+    float model_fov;               /* FOV that the model path would use     */
+    float brain_pos_delta;         /* metres between brain and model poses  */
+    float brain_angle_delta;       /* degrees between brain and model fwd   */
+    RR_V3 model_pos;               /* model-path pose, diagnostic only      */
+    RR_V3 model_fwd, model_right, model_up;
 } RR_CAMERA;
 
 /* Resolve the module, classes and current instances; start background
@@ -198,6 +244,14 @@ void game_cam_clear(void);
 /* 0 = not attempted yet, 1 = push hook installed, 2 = installed and applied,
  * -1 = image mismatch. */
 int  game_cam_hook_state(void);
+/* Silent-aim shot hook: redirects the one get_Direction call that feeds a
+ * shot packet. Returns 1 once the relay is in place. State follows the camera
+ * convention: 0 untried, 1 installed, 2 installed and applied, -1 failed. */
+int  game_silent_hook_install(void);
+int  game_silent_hook_state(void);
+/* Opt in to relocating calls inside GameAssembly (camera lock, silent aim).
+ * Default off: ESP and the mouse aim path need no code patch at all. */
+void game_allow_code_patches(int on);
 int  game_discovery_active(void);
 #ifdef RR_PORT_DIAGNOSTICS
 int  game_is_aiming(void);
@@ -255,6 +309,12 @@ int  rr_loot_vacuum(int mode, int apply, RR_V3* local_pos_out,
  * taken / empty flag. apply 0 counts without writing. Returns the number of
  * entries the pass walked. Same client-side authority caveat as the vacuum. */
 int  rr_loot_auto(int mode, int apply, int max_cm, int* out_ok, int* out_skipped);
+
+/* Client-side loot reveal fast-forward. Skips the per-cell scan/shine
+ * animation by completing the one cell the reveal model points at, so the
+ * game advances the pointer at frame rate instead of animation rate. Reads
+ * BR_Config.insta_loot; returns 1 on the frame a cell is completed. */
+int  rr_loot_insta_tick(void);
 
 /* World-space -> screen. Uses the camera basis, Unity's left-handed +Z
  * forward convention, vertical FOV in degrees. 1 = on screen. */

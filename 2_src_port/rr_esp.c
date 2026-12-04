@@ -36,9 +36,6 @@ static volatile LONG g_rescan_now = 0;
 #include "rr_draw.h"
 #include "rr_esp_style.h"  /* MK parser and label formatting used by --selftest. */
 #include "rr_aim.h"
-#include "rr_recoil.h"
-#include "rr_antiaim.h"
-#include "rr_desync.h"
 #include "rr_los.h"
 #include "rr_find.h"
 #include "rr_dupe.h"
@@ -289,28 +286,14 @@ static void sync_game_window(void) {
 }
 
 /* Raw Input: device-level delivery, independent of focus and of the async key
- * table (which some anti-cheats filter for other processes). The mouse deltas
- * feed the recoil module's camera comparison; they are drained once per input
- * worker tick. */
-static volatile LONG g_raw_mx, g_raw_my;
-int rr_raw_mouse_delta(int* dx, int* dy) {
-    LONG x = InterlockedExchange(&g_raw_mx, 0);
-    LONG y = InterlockedExchange(&g_raw_my, 0);
-    if (dx) *dx = (int)x;
-    if (dy) *dy = (int)y;
-    return x != 0 || y != 0;
-}
+ * table (which some anti-cheats filter for other processes). */
 static int raw_input_on(void) {
-    RAWINPUTDEVICE rid[2];
-    rid[0].usUsagePage = 0x01;       /* generic desktop */
-    rid[0].usUsage = 0x06;           /* keyboard        */
-    rid[0].dwFlags = RIDEV_INPUTSINK;
-    rid[0].hwndTarget = g_hwnd;
-    rid[1].usUsagePage = 0x01;
-    rid[1].usUsage = 0x02;           /* mouse           */
-    rid[1].dwFlags = RIDEV_INPUTSINK;
-    rid[1].hwndTarget = g_hwnd;
-    return RegisterRawInputDevices(rid, 2, sizeof(RAWINPUTDEVICE)) ? 1 : 0;
+    RAWINPUTDEVICE rid;
+    rid.usUsagePage = 0x01;          /* generic desktop */
+    rid.usUsage = 0x06;              /* keyboard        */
+    rid.dwFlags = RIDEV_INPUTSINK;
+    rid.hwndTarget = g_hwnd;
+    return RegisterRawInputDevices(&rid, 1, sizeof(RAWINPUTDEVICE)) ? 1 : 0;
 }
 
 static char g_exe[64] = GAME_EXE;  /* overridable with --exe for driver tests */
@@ -478,79 +461,6 @@ static void aa_tick(unsigned snapshot_seq, DWORD snapshot_at) {
     last_snapshot = snapshot_seq;
     last_update = now;
     rr_aim_update(g_render, g_nrender, &g_rcam, width, height);
-}
-
-/* Model anti-aim.
- *
- * The replicated transform is what other clients interpolate, so the offset is
- * written there instead of into the camera. The base is the current view yaw:
- * the character normally faces where the camera looks, so view + offset is the
- * angle the game would have produced plus the spoof.
- *
- * Best-effort by construction: the game re-derives the field from input every
- * tick and the server may reject a value it disagrees with. A separate process
- * cannot prevent that. What it does give is a facing that is wrong for anything
- * predicting from the replicated angle.
- */
-#ifndef RR_OFF_PRIM_VALUE
-#define RR_OFF_PRIM_VALUE 0x18u   /* IPrimitiveModel<T> value; see rr_game.c */
-#endif
-static RR_DESYNC_STATE g_desync;
-static uint64_t g_desync_char;     /* character the last write targeted        */
-static int g_flick_base = -1;      /* stance before the first flick write      */
-
-static uint64_t desync_local_char(void) {
-    for (int i = 0; i < g_nrender; ++i) {
-        const RR_PLAYER* p = &g_render[i];
-        if (p->valid && p->local == RR_LOCAL_CONFIRMED && !p->dead && PL(p->addr))
-            return p->addr;
-    }
-    return 0;
-}
-
-static void desync_write_stance(uint64_t character, int value) {
-    uint64_t model = PL(character) ? rr_u64(character + RR_OFF_CHAR_CROUCH) : 0;
-    uint64_t data = PL(model) ? rr_u64(model + RR_OFF_CROUCH_BOOL) : 0;
-    if (!PL(data)) return;
-    uint8_t v = (uint8_t)(value ? 1 : 0);
-    rr_write(data + RR_OFF_PRIM_VALUE, &v, 1);
-}
-
-static void desync_tick(void) {
-    BR_Config* config = br_get();
-    if (!config->antiaim_model) {
-        if (g_desync.started) {
-            /* Leave the stance where the player had it, not where the flick
-             * stopped. Yaw needs no restore: input rewrites it next tick. */
-            if (g_flick_base >= 0 && PL(g_desync_char))
-                desync_write_stance(g_desync_char, g_flick_base);
-            rr_desync_reset(&g_desync, 0);
-        }
-        g_flick_base = -1;
-        return;
-    }
-    uint64_t character = desync_local_char();
-    if (!character) return;
-    if (!rr_desync_step(&g_desync, config->antiaim_model_mode,
-                        config->antiaim_model_speed, config->antiaim_model_range,
-                        timeGetTime())) return;
-    uint64_t transform = rr_u64(character + RR_OFF_CHAR_TRANSFORM);
-    if (!PL(transform)) return;
-    float yaw = atan2f(g_rcam.fwd.x, g_rcam.fwd.z);
-    if (!(yaw > -1.0e9f) || !(yaw < 1.0e9f)) return;
-    yaw += g_desync.offset_deg * 0.01745329252f;
-    if (!rr_write(transform + RR_OFF_CTM_YAW, &yaw, sizeof yaw)) return;
-    g_desync_char = character;
-    if (config->antiaim_flick) {
-        if (g_flick_base < 0) {
-            uint64_t model = rr_u64(character + RR_OFF_CHAR_CROUCH);
-            uint64_t data = PL(model) ? rr_u64(model + RR_OFF_CROUCH_BOOL) : 0;
-            uint8_t original = 0;
-            if (PL(data) && rr_read(data + RR_OFF_PRIM_VALUE, &original, 1))
-                g_flick_base = original;
-        }
-        desync_write_stance(character, g_desync.phase);
-    }
 }
 
 /* Threads. */
@@ -1035,8 +945,6 @@ static DWORD WINAPI RenderThread(LPVOID p) {
         if (!g_demo) {
             __try { aa_tick(snapshot_seq, snapshot_at); }
             __except (EXCEPTION_EXECUTE_HANDLER) { hklogf("exception in aa_tick"); }
-            __try { desync_tick(); }
-            __except (EXCEPTION_EXECUTE_HANDLER) { hklogf("exception in desync_tick"); }
         }
 
         /* Skip presenting an unchanged frame to reduce compositor work and leave
@@ -1126,14 +1034,6 @@ static LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 int id = vk_to_id((int)kb->VKey);
                 if (id && (kb->Flags & RI_KEY_BREAK)) hk_release(id);
                 else if (id) hk_deliver(id, "raw");
-            } else if (ri->header.dwType == RIM_TYPEMOUSE) {
-                const RAWMOUSE* ms = &ri->data.mouse;
-                /* Absolute coordinates come from tablets and RDP; they are not
-                 * relative movement and would poison the recoil comparison. */
-                if (!(ms->usFlags & MOUSE_MOVE_ABSOLUTE)) {
-                    if (ms->lLastX) InterlockedAdd(&g_raw_mx, ms->lLastX);
-                    if (ms->lLastY) InterlockedAdd(&g_raw_my, ms->lLastY);
-                }
             }
         }
         return DefWindowProc(h, m, w, l);
@@ -1255,7 +1155,8 @@ static int run_selftest(void) {
     written.show_health = written.show_crouch = written.show_vehicle_markers = written.show_vehicle_occupants = 1;
     written.show_containers = written.show_doors = written.show_dropped_loot = written.show_vehicle_loot = 1;
     written.aa_los_on = 1;
-    written.aa_closest_first = 1;
+    written.aim_nearest_target = 1;
+    written.aim_nearest_body = 1;
     written.show_loot = written.show_loot_nodes = written.vehicle_chams = 1;
     written.show_self = 1;
     written.show_cops = written.show_civilians = 1;
@@ -1276,20 +1177,14 @@ static int run_selftest(void) {
     written.trigger_targets = RR_REL_POLICE; written.show_spread_visualizer = 1;
     written.aa_bone = RR_AIM_FEET;
     written.aim_require_fire = 1; written.trigger_head_only = 1;
-    written.norecoil_enabled = 1; written.norecoil_mode = 2; written.norecoil_strength = 150;
-    written.norecoil_horizontal = 40;
-    written.antiaim_enabled = 1; written.antiaim_mode = 3; written.antiaim_speed = 70;
-    written.antiaim_range = 12; written.antiaim_key = VK_SHIFT;
-    written.antiaim_model = 1; written.antiaim_model_mode = 2;
-    written.antiaim_model_speed = 80; written.antiaim_model_range = 135;
-    written.antiaim_flick = 1;
     written.color[7].rgb[0] = 117;
     check(have_temp && cfg_save_at(config_path, &written) && cfg_load_at(config_path, &loaded) &&
           loaded.radar_range == 275 && loaded.radar_on == 1 && loaded.radar_world == 1 &&
           loaded.show_containers == 1 && loaded.show_doors == 1 && loaded.show_dropped_loot == 1 && loaded.show_vehicle_loot == 1 &&
           loaded.show_health == 1 && loaded.show_crouch == 1 && loaded.show_vehicle_markers == 1 && loaded.show_vehicle_occupants == 1 && loaded.aa_los_on == 1 &&
-          loaded.aa_closest_first == 1 && loaded.aim_key == VK_RBUTTON && loaded.aa_bone == RR_AIM_FEET && loaded.color[7].rgb[0] == 117,
-          "config round trip saves radar, aim and colors");
+          loaded.aim_nearest_target == 1 && loaded.aim_nearest_body == 1 &&
+          loaded.aim_key == VK_RBUTTON && loaded.aa_bone == RR_AIM_FEET && loaded.color[7].rgb[0] == 117,
+          "config round trip saves radar, aim, target choice and colors");
     check(loaded.show_loot && loaded.show_loot_nodes && loaded.vehicle_chams,
           "config round trip saves loot and vehicle chams switches");
     check(loaded.show_self == 1, "config round trip saves self ESP switch");
@@ -1307,17 +1202,8 @@ static int run_selftest(void) {
     check(loaded.show_npcs == 1 && loaded.show_prisoners == 1 && loaded.esp_weapon_icon == 1 &&
           loaded.esp_role_label == 1 && loaded.esp_text_distance == 0 && loaded.line_w == 2,
           "ESP icon, category, thickness and unlimited text settings round trip");
-    check(loaded.aim_require_fire == 1 && loaded.trigger_head_only == 1 &&
-          loaded.norecoil_enabled == 1 && loaded.norecoil_mode == 2 &&
-          loaded.norecoil_strength == 150 && loaded.norecoil_horizontal == 40 &&
-          loaded.antiaim_enabled == 1 && loaded.antiaim_mode == 3 &&
-          loaded.antiaim_speed == 70 && loaded.antiaim_range == 12 &&
-          loaded.antiaim_key == VK_SHIFT,
-          "config round trip saves recoil and anti-aim settings");
-    check(loaded.antiaim_model == 1 && loaded.antiaim_model_mode == 2 &&
-          loaded.antiaim_model_speed == 80 && loaded.antiaim_model_range == 135 &&
-          loaded.antiaim_flick == 1,
-          "config round trip saves model anti-aim and stance flicker");
+    check(loaded.aim_require_fire == 1 && loaded.trigger_head_only == 1,
+          "config round trip saves fire-only and head-only switches");
     check(loaded.show_party == 1 && loaded.esp_weapon_mk == 1 && loaded.show_loot_price == 1 && loaded.loot_price_source == 2,
           "Party, MK and configurable loot price settings round trip");
     BR_Config legacy_aim = {0};
@@ -1431,53 +1317,6 @@ static int run_selftest(void) {
         check(n == 2, "chain file parsed two symbols");
         check(chain_defined("world") && chain_defined("camera"), "chain symbols are registered");
         DeleteFileA(tmp);
-    }
-    /* 5. recoil and anti-aim math (pure, no input is sent). */
-    {
-        float px = 0, py = 0;
-        check(rr_recoil_class("rc556") == RR_WCLASS_RIFLE &&
-              rr_recoil_class("dp9_m1") == RR_WCLASS_PISTOL &&
-              rr_recoil_class("shotgun_01") == RR_WCLASS_SHOTGUN &&
-              rr_recoil_class("mp5") == RR_WCLASS_SMG &&
-              rr_recoil_class("awm") == RR_WCLASS_SNIPER &&
-              rr_recoil_class("") == RR_WCLASS_OTHER,
-              "recoil classes route weapon names");
-        rr_recoil_pattern(RR_WCLASS_RIFLE, 0, &px, &py);
-        check(isfinite(px) && isfinite(py) && py > 0.0f,
-              "rifle pattern starts with a downward correction");
-        rr_recoil_pattern(RR_WCLASS_RIFLE, 100000, &px, &py);
-        check(isfinite(px) && isfinite(py) && py > 0.0f,
-              "pattern clamps beyond the table end");
-        RR_RECOIL_STATE recoil = {0};
-        RR_V3 fwd = { 0, 0, 1 };
-        int mx = 0, my = 0;
-        check(rr_recoil_tick(&recoil, RR_RECOIL_PATTERN, 100, 25, 0, RR_WCLASS_RIFLE,
-                             &fwd, 60.0f, 1080, 100, 0, 0, 1000, &mx, &my) == 0 &&
-              mx == 0 && my == 0,
-              "recoil emits nothing while not firing");
-        int emitted = 0;
-        for (int i = 1; i <= 20; ++i)
-            if (rr_recoil_tick(&recoil, RR_RECOIL_PATTERN, 100, 25, 1, RR_WCLASS_RIFLE,
-                               &fwd, 60.0f, 1080, 100, 0, 0, 1000u + (unsigned)i * 16u, &mx, &my))
-                emitted = 1;
-        check(emitted && my > 0 && my <= 90, "pattern recoil pulls down within bounds");
-        RR_ANTIAIM_STATE aa = {0};
-        int ax = 0, ay = 0;
-        rr_antiaim_tick(&aa, RR_ANTIAIM_STATIC, 50, 8, 1000, &ax, &ay);
-        check(ax == 8 && ay == 0, "static anti-aim applies the offset once");
-        rr_antiaim_tick(&aa, RR_ANTIAIM_STATIC, 50, 8, 1016, &ax, &ay);
-        check(ax == 0 && ay == 0, "static anti-aim holds after the first move");
-        rr_antiaim_reset(&aa);
-        rr_antiaim_tick(&aa, RR_ANTIAIM_SPIN, 50, 6, 1000, &ax, &ay);
-        check(ax != 0 && ax >= -6 && ax <= 6 && ay == 0,
-              "spin anti-aim stays inside the range");
-        rr_antiaim_reset(&aa);
-        int bounded = 1;
-        for (unsigned t = 1000; t < 1600; t += 16) {
-            rr_antiaim_tick(&aa, RR_ANTIAIM_RANDOM, 80, 10, t, &ax, &ay);
-            if (ax < -20 || ax > 20 || ay < -10 || ay > 10) bounded = 0;
-        }
-        check(bounded, "random anti-aim stays inside twice the range");
     }
     /* 6. weapon MK parser: explicit trailing markers only. */
     {

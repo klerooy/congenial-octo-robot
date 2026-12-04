@@ -857,6 +857,18 @@ int rr_target_call(uint32_t pid, const char* trigger_module, const char* trigger
     if (log) fprintf(log, "  call: fn=0x%llX returned after %ums, rax=0x%llX\n",
                      (unsigned long long)fn, waited_ms,
                      (unsigned long long)(result ? *result : 0));
+    /* The trampoline has run and the import slot is original again, so nothing
+     * can reach this page. Drop its RWX protection now: a private writable and
+     * executable page is the cheapest thing for a scanner to find, and this one
+     * has no reason to stay writable once the call it carried is over. The
+     * image gate refuses the request on a process that is not the protected
+     * target, which only happens in a mapping test; the write is best effort. */
+    {
+        long st = 0;
+        unsigned pstage = 0;
+        uint32_t old = 0;
+        rr_exec_protect(pid, blk, MAP_BLOCK, PAGE_READONLY, &st, &pstage, &old);
+    }
     return 1;
 }
 

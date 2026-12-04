@@ -10,10 +10,11 @@
 #include "menu_bridge.h"
 #include "rr_esp_style.h"
 #include "rr_label_layout.h"
-#include "rr_desync.h"
 static SHORT keys[256];
 static DWORD fake_now;
 static int los_result = 1, los_static_result = 1;
+/* Silent-aim fallback test: reject only rays above the chest line. */
+static int los_block_head = 0;
 static int send_calls, packet_count, send_result = -1;
 static int gate_foreground = 1, cursor_shown = 0;
 static INPUT packets[64];
@@ -40,23 +41,13 @@ static BOOL WINAPI fake_cursor_info(PCURSORINFO ci) {
 #define RR_AIM_NOW() ((ULONGLONG)fake_now)
 #include "rr_aim.c"
 int rr_raw_mouse_delta(int* dx, int* dy) { if (dx) *dx = 0; if (dy) *dy = 0; return 0; }
-/* Nospread issues a write through the driver transport; the harness records
- * what was written instead of touching memory. */
-static int write_calls;
-static uint64_t write_addr[8];
-static size_t write_len[8];
-static unsigned char write_buf[8][16];
-int rr_write(uint64_t at, const void* in, size_t n) {
-    if (write_calls < 8 && in && n <= 16) {
-        write_addr[write_calls] = at; write_len[write_calls] = n;
-        memcpy(write_buf[write_calls], in, n);
-    }
-    ++write_calls;
-    return 1;
-}
 BR_Config* br_get(void) { return &config; }
 int rr_los_available(void) { return 1; }
-int rr_los_check(RR_V3 from, RR_V3 to) { (void)from; (void)to; return los_result; }
+int rr_los_check(RR_V3 from, RR_V3 to) {
+    (void)from;
+    if (los_block_head && to.y > 0.05f) return RR_LOS_BLOCKED;
+    return los_result;
+}
 int rr_los_check_static(RR_V3 from, RR_V3 to) { (void)from; (void)to; return los_static_result; }
 int rr_gate_foreground(void) { return gate_foreground; }
 HWND rr_gate_hwnd(void) { return NULL; }
@@ -82,8 +73,9 @@ static void fixture(void) {
     camera.valid=1; camera.fov=60; camera.fwd.z=2; camera.right.x=1; camera.up.y=1;
     config.aim_key=VK_RBUTTON; config.aim_fov=100; config.aim_smooth=30; config.aa_aim_cal=100;
     config.trigger_delay=80; los_result=RR_LOS_CLEAR; los_static_result=RR_LOS_CLEAR;
+    los_block_head=0;
     fake_now=1000; send_result=-1; gate_foreground=1; cursor_shown=0;
-    send_calls=packet_count=0; write_calls=0;
+    send_calls=packet_count=0;
     rr_aim_set_camera_mode(0);   /* deterministic mouse path; the camera mock is absent */
     for(int i=0;i<2;++i) {
         targets[i].valid=1; targets[i].addr=0x1000+i*0x100; targets[i].id=i+1;
@@ -134,21 +126,47 @@ int main(void) {
     keys[VK_RBUTTON]=0; rr_aim_update(targets,2,&camera,1920,1080); assert(send_calls==1&&!rr_aim_is_active());
     keys[VK_RBUTTON]=(SHORT)0x8000; config.menu_open=1;
     rr_aim_update(targets,2,&camera,1920,1080); assert(send_calls==1&&!rr_aim_is_active());
-    /* The picker is strict about line of sight: an unresolved query cannot
-     * certify a clear ray, so the target is skipped until the collision worker
-     * reports CLEAR. */
+    /* Steering fails open on an unresolved ray: UNKNOWN is not a measured
+     * wall, so the crosshair keeps following the body. A measured BLOCKED ray
+     * still drops it. */
     config.menu_open=0; config.aa_los_on=1; los_result=RR_LOS_UNKNOWN;
-    rr_aim_update(targets,2,&camera,1920,1080); assert(send_calls==1&&!rr_aim_is_active());
-    los_result=RR_LOS_BLOCKED; rr_aim_update(targets,2,&camera,1920,1080); assert(send_calls==1&&!rr_aim_is_active());
-    los_result=RR_LOS_CLEAR; fake_now+=16;
     rr_aim_update(targets,2,&camera,1920,1080); assert(send_calls==2&&rr_aim_is_active());
+    los_result=RR_LOS_BLOCKED; rr_aim_update(targets,2,&camera,1920,1080); assert(send_calls==2&&!rr_aim_is_active());
+    los_result=RR_LOS_CLEAR; fake_now+=16;
+    rr_aim_update(targets,2,&camera,1920,1080); assert(send_calls==3&&rr_aim_is_active());
+    /* The split in one place: steering accepts UNKNOWN, firing does not. */
     los_result=RR_LOS_UNKNOWN;
+    assert(aim_clear_path_soft((RR_V3){0},(RR_V3){0}));
     assert(!aim_clear_path((RR_V3){0},(RR_V3){0}));
     los_result=RR_LOS_BLOCKED;
+    assert(!aim_clear_path_soft((RR_V3){0},(RR_V3){0}));
     assert(!aim_clear_path((RR_V3){0},(RR_V3){0}));
     los_result=RR_LOS_CLEAR;
+    assert(aim_clear_path_soft((RR_V3){0},(RR_V3){0}));
     assert(aim_clear_path((RR_V3){0},(RR_V3){0}));
-    puts("AIM CHECKS OK: crosshair selection, living-target filter, relation masks, keys, menu, strict LOS, smoothing");
+    /* A seated occupant's steering ray follows the same rule on the static
+     * trace; the trigger's static test further down stays strict. */
+    los_static_result=RR_LOS_UNKNOWN;
+    assert(aim_clear_static_path_soft((RR_V3){0},(RR_V3){0}));
+    assert(!aim_clear_static_path((RR_V3){0},(RR_V3){0}));
+    los_static_result=RR_LOS_BLOCKED;
+    assert(!aim_clear_static_path_soft((RR_V3){0},(RR_V3){0}));
+    los_static_result=RR_LOS_CLEAR;
+    assert(aim_clear_static_path_soft((RR_V3){0},(RR_V3){0}));
+    puts("AIM CHECKS OK: crosshair selection, living-target filter, relation masks, keys, menu, fail-open steering LOS, strict firing LOS, smoothing");
+
+    /* The Face selection is a renderer group. A body that fell back to the
+     * seven-joint rig must still be steered through its head joint instead of
+     * leaving the worker silent. */
+    fixture();
+    config.aim_enabled=1; config.aa_bone=RR_AIM_FACE; config.aim_fov=300;
+    targets[0].full_rig=0; targets[0].nbones=7;
+    for(int b=0;b<7;++b){ targets[0].bone[b][0]=0.3f; targets[0].bone[b][1]=0.5f; targets[0].bone[b][2]=10; }
+    targets[0].bone_group[RR_AIM_HEAD]=5; targets[0].bone[5][0]=0.0f;
+    keys[VK_RBUTTON]=(SHORT)0x8000;
+    rr_aim_update(targets,1,&camera,1920,1080);
+    assert(send_calls==1&&rr_aim_is_active());
+    keys[VK_RBUTTON]=0;
 
     fixture();
     pick=rr_trigger_pick(targets,1,&camera,&config,clear_path); assert(pick.player==&targets[0]);
@@ -282,49 +300,6 @@ int main(void) {
         puts("LABEL LAYOUT CHECKS OK: nearest free line, sideways space, dropped label when full, "
              "fixed anchors and reset");
     }
-    {
-        RR_DESYNC_STATE st, st2;
-        assert(rr_desync_wrap_deg(0.0f) == 0.0f);
-        assert(rr_desync_wrap_deg(90.0f) == 90.0f);
-        assert(rr_desync_wrap_deg(180.0f) == -180.0f);
-        assert(rr_desync_wrap_deg(190.0f) == -170.0f);
-        assert(rr_desync_wrap_deg(-190.0f) == 170.0f);
-        assert(rr_desync_wrap_deg(540.0f) == -180.0f);
-        assert(rr_desync_wrap_deg(NAN) == 0.0f);
-        assert(rr_desync_wrap_deg(INFINITY) == 0.0f);
-        /* Spin advances 45 degrees per step and wraps back into range. */
-        rr_desync_reset(&st, 7u);
-        assert(rr_desync_step(&st, RR_DESYNC_SPIN, 100, 90, 1000) && st.offset_deg == 45.0f);
-        assert(!rr_desync_step(&st, RR_DESYNC_SPIN, 100, 90, 1010));
-        assert(rr_desync_step(&st, RR_DESYNC_SPIN, 100, 90, 1033) && st.offset_deg == 90.0f);
-        assert(rr_desync_step(&st, RR_DESYNC_SPIN, 100, 90, 1066) && st.offset_deg == 135.0f);
-        assert(rr_desync_step(&st, RR_DESYNC_SPIN, 100, 90, 1099) && st.offset_deg == -180.0f);
-        /* Jitter alternates, static holds, random stays inside the range. */
-        rr_desync_reset(&st, 7u);
-        assert(rr_desync_step(&st, RR_DESYNC_JITTER, 100, 30, 0) && st.offset_deg == 30.0f);
-        assert(rr_desync_step(&st, RR_DESYNC_JITTER, 100, 30, 34) && st.offset_deg == -30.0f);
-        rr_desync_reset(&st, 7u);
-        assert(rr_desync_step(&st, RR_DESYNC_STATIC, 50, 75, 0) && st.offset_deg == 75.0f);
-        rr_desync_reset(&st, 99u);
-        rr_desync_reset(&st2, 99u);
-        for (int i = 0; i < 8; ++i) {
-            unsigned at = (unsigned)(i * 34);
-            assert(rr_desync_step(&st, RR_DESYNC_RANDOM, 100, 60, at));
-            assert(rr_desync_step(&st2, RR_DESYNC_RANDOM, 100, 60, at));
-            assert(st.offset_deg == st2.offset_deg);
-            assert(st.offset_deg >= -60.0f && st.offset_deg <= 60.0f);
-        }
-        /* Rate mapping: 1 percent is 1 Hz, 100 percent is the 30 Hz ceiling. */
-        rr_desync_reset(&st, 7u);
-        assert(rr_desync_step(&st, RR_DESYNC_STATIC, 1, 10, 0));
-        assert(!rr_desync_step(&st, RR_DESYNC_STATIC, 1, 10, 999));
-        assert(rr_desync_step(&st, RR_DESYNC_STATIC, 1, 10, 1000));
-        /* A disabled planner publishes nothing until it is stepped again. */
-        rr_desync_reset(&st, 7u);
-        assert(!st.started && st.offset_deg == 0.0f);
-        puts("MODEL ANTI-AIM CHECKS OK: angle wrap, spin step, jitter/static/random ranges, "
-             "rate mapping, determinism and reset");
-    }
     puts("ESP STYLE CHECKS OK: weapon atlas mapping, health thresholds, role colors, distance fade, configurable/unlimited label range");
 
     /* Manual fire suppresses the trigger: while the left button is held no
@@ -337,48 +312,33 @@ int main(void) {
     assert(packets[0].mi.dwFlags==MOUSEEVENTF_LEFTDOWN&&packets[1].mi.dwFlags==MOUSEEVENTF_LEFTUP);
     puts("TRIGGER FIRE GATE OK: a manual shot suppresses the synthetic click");
 
-    /* Nospread writes zero into both carriers the snapshot resolved, so the
-     * cone is closed at the source and not merely hidden in the HUD. */
-    fixture(); config.nospread=1;
-    targets[0].local=1;
-    targets[0].has_spread_data=1; targets[0].spread_value=0.02f; targets[0].spread_addr=0x5000;
-    targets[0].has_fake_spread_data=1; targets[0].spread_move=0.005f;
-    targets[0].spread_air=0.004f; targets[0].fake_spread_addr=0x6000;
-    rr_aim_update(targets,1,&camera,1920,1080);
-    assert(write_calls==2);
-    assert(write_addr[0]==0x5000&&write_len[0]==sizeof(float));
-    {
-        float v; memcpy(&v,write_buf[0],sizeof(v)); assert(v==0.0f);
-    }
-    assert(write_addr[1]==0x6000&&write_len[1]==3*sizeof(float));
-    {
-        float t[3]; memcpy(t,write_buf[1],sizeof(t));
-        assert(t[0]==0.0f&&t[1]==0.0f&&t[2]==0.0f);
-    }
-    /* A closed cone is not rewritten every frame... */
-    targets[0].spread_value=0.0f; targets[0].spread_move=0.0f; targets[0].spread_air=0.0f;
-    rr_aim_update(targets,1,&camera,1920,1080);
-    assert(write_calls==2);
-    /* ...and the switch really gates it. */
-    fixture(); targets[0].local=1;
-    targets[0].has_spread_data=1; targets[0].spread_value=0.02f; targets[0].spread_addr=0x5000;
-    rr_aim_update(targets,1,&camera,1920,1080);
-    assert(write_calls==0);
-    puts("NOSPREAD OK: both carriers zeroed, closed cone silent, switch gated");
 
-    /* Ignore prone must treat a knocked-out body as prone even when the rig and
-     * the replicated prone flag still read upright. */
+    /* Ignore prone follows the replicated knockout state, not the rig pose. A
+     * knocked-out body is filtered even when the rig reads upright; a flat
+     * ragdoll without the knockout state (car hit) stays targetable. */
     fixture(); config.aim_ignore_prone=1;
     targets[0].knocked=1; targets[0].prone=0;
     assert(!rr_aim_pick(targets,1,&camera,1920,1080,&config,0,0,-1,NULL).player);
     assert(!rr_trigger_pick(targets,1,&camera,&config,clear_path).player);
     targets[0].knocked=0; targets[0].prone=1;
-    assert(!rr_aim_pick(targets,1,&camera,1920,1080,&config,0,0,-1,NULL).player);
-    assert(!rr_trigger_pick(targets,1,&camera,&config,clear_path).player);
+    assert(rr_aim_pick(targets,1,&camera,1920,1080,&config,0,0,-1,NULL).player==&targets[0]);
+    assert(rr_trigger_pick(targets,1,&camera,&config,clear_path).player==&targets[0]);
     targets[0].prone=0;
     assert(rr_aim_pick(targets,1,&camera,1920,1080,&config,0,0,-1,NULL).player==&targets[0]);
     assert(rr_trigger_pick(targets,1,&camera,&config,clear_path).player==&targets[0]);
-    puts("IGNORE PRONE OK: knocked and prone bodies are skipped by aim and trigger");
+    /* A resolved span separates a flat body from an upright or crouched one.
+     * An unresolved or estimated span must stay unknown instead of turning
+     * every target into a prone body when the switch is on. */
+    assert(rr_prone_from_span(1.75f, 0.0f) == 0);
+    assert(rr_prone_from_span(1.15f, 0.0f) == 0);
+    assert(rr_prone_from_span(0.35f, 0.05f) == 1);
+    assert(rr_prone_from_span(NAN, 0.0f) == -1);
+    assert(rr_prone_from_span(0.0f, 0.0f) == -1);
+    assert(rr_prone_from_span(4.0f, 0.0f) == -1);
+    targets[0].prone=-1;
+    assert(rr_aim_pick(targets,1,&camera,1920,1080,&config,0,0,-1,NULL).player==&targets[0]);
+    assert(rr_trigger_pick(targets,1,&camera,&config,clear_path).player==&targets[0]);
+    puts("IGNORE PRONE OK: knocked bodies are skipped, flat ragdolls and unknown stance are kept");
 
     /* Ignore civilian filters only the civilian role; police stay targetable. */
     fixture(); config.aim_ignore_civilian=1;
@@ -401,9 +361,9 @@ int main(void) {
     assert(!rr_trigger_pick(targets,1,&camera,&config,blocked_path).player);
     puts("SEATED STATIC LOS OK: vehicle hull ignored, static wall still blocks");
 
-    /* A seated body can arrive without a resolved rig. The snapshot head
-     * estimate is the fallback for both pickers; on foot the same body is
-     * still rejected because the estimate is not trustworthy there. */
+    /* A body can arrive without a resolved rig. The snapshot head estimate is
+     * the steering fallback on foot and in a vehicle; a blocked ray still
+     * rejects, and firing stays stricter on foot. */
     fixture(); targets[0].inveh=1; targets[0].nbones=0;
     targets[0].head=(RR_V3){0,1.45f,10}; camera.pos.y=1.45f;
     config.aim_fov=300;   /* the synthetic projection is 100 px per metre */
@@ -415,9 +375,189 @@ int main(void) {
     assert(rr_trigger_pick(targets,1,&camera,&config,blocked_path).player==&targets[0]);
     targets[0].inveh=0;
     assert(!rr_aim_pick(targets,1,&camera,1920,1080,&config,0,0,-1,blocked_path).player);
+    assert(rr_aim_pick(targets,1,&camera,1920,1080,&config,0,0,-1,NULL).player==&targets[0]);
     assert(!rr_trigger_pick(targets,1,&camera,&config,blocked_path).player);
-    puts("SEATED NO-RIG OK: head estimate fallback in a vehicle, rejected on foot");
+    puts("NO-RIG FALLBACK OK: steering head estimate on foot and in a vehicle, blocked ray and firing stay strict");
 
+    /* Silent aim: the worker publishes head and chest, the shot path picks one
+     * per call while the shared aim key is held, a blocked head falls back to
+     * the chest, a stale target refuses to redirect, and a zero-length shot
+     * leaves the caller's direction untouched. */
+    fixture();
+    keys[VK_RBUTTON] = (SHORT)0x8000;   /* shared aim key */
+    config.silent_aim = 1;
+    config.silent_head = 100;
+    config.aa_los_on = 1;
+    targets[1].valid = 0;
+    targets[0].bone[0][0] = 0.0f; targets[0].bone[0][1] = 0.2f;
+    targets[0].bone[1][0] = 0.0f; targets[0].bone[1][1] = -0.2f;
+    rr_aim_update(targets, 2, &camera, 1920, 1080);
+    {
+        RR_SILENT_FRAME sf;
+        float origin[3] = {0.0f, 0.0f, 0.0f}, dir[3] = {0.0f, 0.0f, 0.0f};
+        rr_silent_frame_stats(&sf);
+        assert(sf.armed && sf.have_head && sf.have_body);
+        assert(sf.head_pct == 100);
+        assert(rr_silent_direction(origin, dir));
+        assert(dir[1] > 0.01f);   /* head */
+        assert(fabsf(dir[0]) < 0.01f);
+        assert(fabsf(dir[2] - 0.9998f) < 0.01f);
+
+        /* 90/10 is a per-shot draw, so a large sample must land near 90%. */
+        config.silent_head = 90;
+        rr_aim_update(targets, 2, &camera, 1920, 1080);
+        int heads = 0, bodies = 0;
+        for (int i = 0; i < 1000; ++i) {
+            float d[3] = {0.0f, 0.0f, 0.0f};
+            assert(rr_silent_direction(origin, d));
+            if (d[1] > 0.0f) ++heads; else ++bodies;
+        }
+        assert(heads + bodies == 1000);
+        assert(heads > 800 && heads < 980);
+
+        config.silent_head = 0;
+        rr_aim_update(targets, 2, &camera, 1920, 1080);
+        for (int i = 0; i < 64; ++i) {
+            float d[3];
+            assert(rr_silent_direction(origin, d));
+            assert(d[1] < 0.0f);   /* chest only */
+        }
+
+        /* The head is behind cover, the chest is not: arming stays on and
+         * every shot is sent to the chest even with a 100% head setting. */
+        config.silent_head = 100;
+        los_block_head = 1;
+        rr_aim_update(targets, 2, &camera, 1920, 1080);
+        rr_silent_frame_stats(&sf);
+        assert(sf.armed && !sf.have_head && sf.have_body);
+        for (int i = 0; i < 32; ++i) {
+            float d[3];
+            assert(rr_silent_direction(origin, d));
+            assert(d[1] < 0.0f);
+        }
+        rr_silent_frame_stats(&sf);
+        assert(sf.fallbacks >= 32u);
+        los_block_head = 0;
+
+        /* A target older than the freshness window is not redirected. */
+        fake_now += 1000;
+        assert(!rr_silent_direction(origin, dir));
+
+        /* Disabling the switch, or losing the snapshot, disarms the path. */
+        fixture();
+        keys[VK_RBUTTON] = (SHORT)0x8000;
+        config.silent_aim = 1;
+        config.silent_head = 100;
+        config.aa_los_on = 1;
+        targets[1].valid = 0;
+        targets[0].bone[0][0] = 0.0f; targets[0].bone[0][1] = 0.2f;
+        targets[0].bone[1][0] = 0.0f; targets[0].bone[1][1] = -0.2f;
+        rr_aim_update(targets, 2, &camera, 1920, 1080);
+        rr_silent_frame_stats(&sf);
+        assert(sf.armed);
+        config.silent_aim = 0;
+        rr_aim_update(targets, 2, &camera, 1920, 1080);
+        rr_silent_frame_stats(&sf);
+        assert(!sf.armed);
+        assert(!rr_silent_direction(origin, dir));
+
+        /* A target exactly at the shot origin has no direction: fail closed
+         * and do not modify the caller's buffer. */
+        fixture();
+        keys[VK_RBUTTON] = (SHORT)0x8000;
+        config.silent_aim = 1;
+        config.silent_head = 100;
+        config.aa_los_on = 1;
+        targets[1].valid = 0;
+        targets[0].bone[0][0] = 0.0f; targets[0].bone[0][1] = 0.2f;
+        targets[0].bone[1][0] = 0.0f; targets[0].bone[1][1] = -0.2f;
+        rr_aim_update(targets, 2, &camera, 1920, 1080);
+        {
+            float same[3] = {targets[0].bone[0][0], targets[0].bone[0][1],
+                             targets[0].bone[0][2]};
+            float untouched[3] = {7.0f, 7.0f, 7.0f};
+            assert(!rr_silent_direction(same, untouched));
+            assert(untouched[0] == 7.0f && untouched[1] == 7.0f && untouched[2] == 7.0f);
+        }
+    }
+    puts("SILENT AIM OK: shared-key arming, 90/10 per-shot split, chest fallback, stale and zero-length refusal");
+
+    /* Authoritative input record: TryGetInputData output is what the server
+     * consumes. A shot record is rewritten to the silent angles and loses its
+     * look offset; a movement record is left byte-identical. */
+    fixture();
+    keys[VK_RBUTTON] = (SHORT)0x8000;   /* shared aim key */
+    config.silent_aim = 1;
+    config.silent_head = 100;
+    config.aa_los_on = 1;
+    targets[1].valid = 0;
+    targets[0].bone[0][0] = 0.0f; targets[0].bone[0][1] = 0.2f;
+    targets[0].bone[1][0] = 0.0f; targets[0].bone[1][1] = -0.2f;
+    rr_aim_update(targets, 2, &camera, 1920, 1080);
+    {
+        unsigned char shot[0x50];
+        memset(shot, 0, sizeof shot);
+        *(int*)(shot + 0x18) = 123;
+        *(int*)(shot + 0x1C) = -456;
+        *(int*)(shot + 0x38) = 7;
+        shot[0x2C] = 1;
+        assert(rr_silent_patch_snapshot(shot));
+        float yaw = 0.0f, pitch = 0.0f;
+        int offset = -1;
+        memcpy(&yaw, shot + 0x18, sizeof yaw);
+        memcpy(&pitch, shot + 0x1C, sizeof pitch);
+        memcpy(&offset, shot + 0x38, sizeof offset);
+        assert(fabsf(yaw) < 0.01f);
+        assert(pitch < -0.01f);            /* head is above the eye line */
+        assert(shot[0x14] == 1);           /* IsLookDirectionInput */
+        assert(offset == 0);               /* ShotLookOffset */
+        RR_SILENT_FRAME sf;
+        rr_silent_frame_stats(&sf);
+        assert(sf.input_shots == 1 && sf.input_head_shots == 1);
+
+        unsigned char move[0x50];
+        memset(move, 0, sizeof move);
+        assert(!rr_silent_patch_snapshot(move));
+
+        /* The Aimbot tab's hold key gates the redirect at the shot, closing
+         * the one-frame window between a key release and the next worker tick. */
+        keys[VK_RBUTTON] = 0;
+        memset(shot, 0, sizeof shot);
+        shot[0x2C] = 1;
+        assert(!rr_silent_patch_snapshot(shot));
+        keys[VK_RBUTTON] = (SHORT)0x8000;
+        assert(rr_silent_patch_snapshot(shot));
+    }
+    puts("SILENT SNAPSHOT OK: shot record rewritten, movement and key release untouched");
+
+    /* The shared hold key also drives the fire loop: one synthetic click per
+     * interval while the target is inside the Aimbot FOV, none after release. */
+    fixture();
+    config.silent_aim = 1;
+    config.silent_head = 100;
+    config.aa_los_on = 1;
+    config.aim_fov = 100;
+    config.silent_fire_ms = 120;
+    targets[1].valid = 0;
+    targets[0].bone[0][0] = 0.0f; targets[0].bone[0][1] = 0.2f;
+    targets[0].bone[1][0] = 0.0f; targets[0].bone[1][1] = -0.2f;
+    keys[VK_RBUTTON] = (SHORT)0x8000;
+    fake_now = 2000;
+    rr_aim_update(targets, 2, &camera, 1920, 1080);
+    assert(send_calls == 1 && packet_count == 2);
+    assert(packets[0].mi.dwFlags == MOUSEEVENTF_LEFTDOWN);
+    assert(packets[1].mi.dwFlags == MOUSEEVENTF_LEFTUP);
+    fake_now = 2100;
+    rr_aim_update(targets, 2, &camera, 1920, 1080);
+    assert(send_calls == 1);
+    fake_now = 2130;
+    rr_aim_update(targets, 2, &camera, 1920, 1080);
+    assert(send_calls == 2);
+    keys[VK_RBUTTON] = 0;
+    fake_now = 2300;
+    rr_aim_update(targets, 2, &camera, 1920, 1080);
+    assert(send_calls == 2);
+    puts("SILENT FIRE OK: hold-key click at the configured interval, stops on release");
 
     puts("ALL AIM/TRIGGER CHECKS PASSED; SendInput was mocked throughout");
     return 0;

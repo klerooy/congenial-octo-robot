@@ -11,6 +11,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>
 #include <mmsystem.h>
 #pragma comment(lib, "winmm.lib")
 #include <stdio.h>
@@ -25,6 +26,7 @@
 #include "rr_chain.h"
 #include "menu_bridge.h"
 #include "rr_game.h"
+#include "rr_aim.h"
 #include "robrun_offsets.h"
 /* Concrete PositionModel fields come from the supplemental SDK. The requested
  * base header is kept verbatim, including its generic +0x38 position offsets. */
@@ -34,11 +36,44 @@
 #include "rr_cham_model.h"
 #include "rr_rig_map.h"
 #include "rr_body_joints.h"
+#include "rr_cam_offsets.h"
 
-/* Discovery timing log, written beside the overlay. Kept small and only at
- * stage boundaries so a cold start can be timed without guessing. */
+/* Runtime artifacts stay out of the game folder: EAC scans it, and a file
+ * named discovery.log beside ROB RUN.exe is a fingerprint. %LOCALAPPDATA% is
+ * writable from the game process and survives a restart.
+ * Built with Win32 only: tls_mark runs before the CRT has per-thread data, so
+ * this cannot use getenv or _snprintf_s. */
+static void artifact_path(const char* name, char* out, size_t n) {
+    char base[512];
+    size_t i = 0, j;
+    DWORD len = GetEnvironmentVariableA("LOCALAPPDATA", base, (DWORD)sizeof base);
+    if (!len || len >= sizeof base)
+        len = GetEnvironmentVariableA("TEMP", base, (DWORD)sizeof base);
+    if (len && len < sizeof base) {
+        char dir[512];
+        for (j = 0; base[j] && i + 1 < sizeof dir; ++j) dir[i++] = base[j];
+        {
+            const char* tail = "\\RobRun";
+            for (j = 0; tail[j] && i + 1 < sizeof dir; ++j) dir[i++] = tail[j];
+        }
+        dir[i] = 0;
+        CreateDirectoryA(dir, NULL);
+        i = 0;
+        for (j = 0; dir[j] && i + 1 < n; ++j) out[i++] = dir[j];
+        if (i + 1 < n) out[i++] = '\\';
+    } else {
+        i = 0;
+    }
+    for (j = 0; name[j] && i + 1 < n; ++j) out[i++] = name[j];
+    out[i] = 0;
+}
+
+/* Discovery timing log, kept small and only at stage boundaries so a cold
+ * start can be timed without guessing. */
 static void dlog(const char* fmt, ...) {
-    FILE* f = fopen("discovery.log", "a");
+    char path[512];
+    artifact_path("discovery.log", path, sizeof path);
+    FILE* f = fopen(path, "a");
     if (!f) return;
     fprintf(f, "%lu ", (unsigned long)GetTickCount());
     va_list ap;
@@ -126,12 +161,15 @@ static char* mark_hex(char* p, unsigned long long v) {
 }
 
 static void tls_mark(const char* what, unsigned long long a, unsigned long long b) {
-    HANDLE h = CreateFileA("C:\\Users\\Public\\rr_int.raw", FILE_APPEND_DATA,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, NULL);
+    char path[512];
+    HANDLE h;
     char line[192];
     char* p = line;
     DWORD wrote = 0;
+    artifact_path("rr_int.raw", path, sizeof path);
+    h = CreateFileA(path, FILE_APPEND_DATA,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return;
     p = mark_hex(p, (unsigned long long)GetCurrentThreadId());
     *p++ = ' ';
@@ -158,7 +196,7 @@ static void tls_mark(const char* what, unsigned long long a, unsigned long long 
 
 /* Generic-wrapper offsets (measured, not in the metadata):
  *   PrimitiveData<T>.value +0x18, ReferenceData<T>.value +0x18,
- *   EnumItem.Name string +0x10. */
+ *   EnumItem.Index +0x18 (the phase items have no Id string). */
 #define RR_OFF_PRIM_VALUE 0x18
 #define RR_OFF_REF_VALUE  0x18
 #define RR_OFF_DESC_NAME  0x10
@@ -200,6 +238,7 @@ static void collect_hits(const char* name);
 static void collect_candidates(const char* name);
 static void find_heap_regions(void);
 static uint64_t resolve_class(const char* name);
+static uint64_t il2cpp_api_class_scan(const char* want);
 static int class_has_field(uint64_t klass, const char* want);
 static void collect_hits_reset(void);
 static void collect_hits_clear_hint(void);
@@ -223,6 +262,9 @@ static char     g_status[256] = "idle";
 typedef struct { float p[4], q[4], s[4]; } MESH_TRS;
 typedef struct {
     uint64_t obj, tr, skel;
+    /* Both transforms so the renderer can fall back to the replicated copy
+     * while the interpolated model is still unpositioned after a stream-in. */
+    uint64_t tr_server, tr_sim;
     RR_V3 hidden_pos;
     RR_V3 hidden_anchor;
     int hidden_in_object;
@@ -237,7 +279,9 @@ typedef struct {
     int32_t  id;
     int64_t  public_id;
     int      armor, crouch, local, is_npc, in_party;
-    int      knocked;
+    int      knocked, knocked_state;
+    unsigned knocked_src;
+    int64_t  ko_end, rv_end, kd_end;
     int      inveh, vehicle_id;
     float    dist;
     char     role[20];
@@ -367,6 +411,10 @@ typedef struct {
     /* The Vector3 this entry reported, kept so the auto-loot driver can write
      * the local player's position over it. Zero when the chain had no vector. */
     uint64_t pos_addr;
+    /* The description that owns pos_addr for the description-backed kinds.
+     * Re-checked together with the model link before a write, so a recycled
+     * address cannot receive loot data. Zero for dropped/vehicle loot. */
+    uint64_t desc;
 } LOOT_ENT_CACHE;
 static LOOT_ENT_CACHE g_loot_ents[RR_MAX_LOOT_ENTS];
 static int g_nloot_ents;
@@ -375,6 +423,7 @@ static DWORD g_loot_ents_stamp;
 static void cache_loot_entities(void);
 static int       g_ncache = 0;
 static int       g_stage_n = 0;
+static volatile unsigned g_scene_generation = 1;  /* bumped whenever the world changes */
 static CRITICAL_SECTION g_cache_cs;
 static int       g_cs_ready = 0;
 static volatile LONG g_worker_started = 0;
@@ -386,6 +435,33 @@ static int g_nhide_objects;
 static uint64_t g_hide_world;
 static DWORD g_hide_stamp;
 static void cache_hide_objects(void);
+
+/* Drop every cache resolved against one WorldEntitiesModel. A scene change
+ * recycles object addresses, so a cached position/flag address may now point
+ * into a different object; publishing zero counts makes every reader and the
+ * loot writers ignore it until the worker rebuilds the cache for the new
+ * world. The read thread copies the same fields under this lock. */
+static void reset_scene_caches(void) {
+    ++g_scene_generation;
+    if (g_cs_ready) EnterCriticalSection(&g_cache_cs);
+    g_ncache = 0;
+    g_nvehicles = 0;
+    g_nloot[0] = g_nloot[1] = 0;
+    g_loot_world[0] = g_loot_world[1] = 0;
+    g_loot_stamp[0] = g_loot_stamp[1] = 0;
+    g_nloot_ents = 0;
+    g_loot_ents_world = 0;
+    g_loot_ents_stamp = 0;
+    g_nworld_markers = 0;
+    g_markers_world = 0;
+    g_markers_stamp = 0;
+    g_nhide_objects = 0;
+    memset(&g_hide_snapshot, 0, sizeof(g_hide_snapshot));
+    g_hide_world = 0;
+    g_hide_stamp = 0;
+    if (g_cs_ready) LeaveCriticalSection(&g_cache_cs);
+    memset(g_motion, 0, sizeof(g_motion));
+}
 
 /* Status. */
 
@@ -763,7 +839,7 @@ uint64_t game_lens_debug(void) { return g_aim_updater; }
 /* Runtime file. */
 
 static void runtime_write_body(FILE* f) {
-    fprintf(f, "# written by RobRunESP; delete to force a rescan\n");
+    fprintf(f, "# runtime cache; delete to force a rescan\n");
     fprintf(f, "class_camera=0x%llX\n", (unsigned long long)g_k_cam);
     fprintf(f, "class_char=0x%llX\n", (unsigned long long)g_k_char);
     fprintf(f, "class_world=0x%llX\n", (unsigned long long)g_k_world);
@@ -796,24 +872,22 @@ static void runtime_save(void) {
      */
     if (!PL(g_world) || !PL(g_k_world)) return;
 
-    FILE* f = fopen(RUNTIME_FILE, "w");
-    if (f) { runtime_write_body(f); fclose(f); }
-
+    /* Only the LOCALAPPDATA copy: a cache beside the game executable is a
+     * file EAC can read, and the alt copy already survives restarts. */
     char alt[512];
     runtime_alt_path(alt, sizeof(alt));
-    if (alt[0]) {
-        f = fopen(alt, "w");
-        if (f) { runtime_write_body(f); fclose(f); }
-    }
+    if (!alt[0]) return;
+    FILE* f = fopen(alt, "w");
+    if (f) { runtime_write_body(f); fclose(f); }
 }
 
 static void runtime_load(void) {
-    FILE* f = fopen(RUNTIME_FILE, "r");
+    /* Prefer the LOCALAPPDATA copy. A cache left beside the game executable
+     * by an older build is only a fallback, never the source of truth. */
     char alt[512] = {0};
-    if (!f) {
-        runtime_alt_path(alt, sizeof(alt));
-        if (alt[0]) f = fopen(alt, "r");
-    }
+    runtime_alt_path(alt, sizeof(alt));
+    FILE* f = alt[0] ? fopen(alt, "r") : NULL;
+    if (!f) f = fopen(RUNTIME_FILE, "r");
     if (!f) return;
     char line[256];
     while (fgets(line, sizeof(line), f)) {
@@ -859,6 +933,19 @@ static int class_named(uint64_t k, const char* want) {
     char nm[128];
     if (!u_class_name(k, nm, sizeof(nm))) return 0;
     return !_stricmp(nm, want);
+}
+
+/* The inventory chain instantiates nested subclasses: a corpse or a crate is
+ * CurrentInventoryModel+Loot, whose runtime class name is just "Loot". An
+ * exact-name test would reject a perfectly valid object, so walk the class
+ * parent chain. `parent` is Il2CppClass+0x58 on this runtime. */
+static int class_isa(uint64_t k, const char* want) {
+    int depth = 0;
+    while (PL(k) && depth++ < 32) {
+        if (class_named(k, want)) return 1;
+        k = rr_u64(k + U_CLASS_PARENT);
+    }
+    return 0;
 }
 
 static int camera_validate(uint64_t c) {
@@ -1897,26 +1984,360 @@ static uint64_t sim_for_server(uint64_t server) {
     return 0;
 }
 
-/* The replicated phase is a reference to one of two static enum items.
- * Compare against <KnockedOut> instead of accepting any phase: after a revive
- * the model stays in DelayAfterRevive for a short time while the player is
- * already back on their feet. Static fields are the primary source; the enum
- * item id is the fallback while the class is still initializing. */
-static int knockout_phase_is_knocked(uint64_t common) {
-    uint64_t data = rr_u64(common + RR_OFF_COMMON_KNOCKOUT_PHASE);
-    if (!PL(data)) return 0;
-    uint64_t item = rr_u64(data + RR_OFF_PRIM_VALUE);
-    if (!PL(item)) return 0;
-    uint64_t statics = u_static_fields(u_klass(item));
-    if (PL(statics)) {
-        uint64_t knocked = rr_u64(statics + RR_OFF_KNOCKED_OUT_STATIC);
-        if (PL(knocked)) return item == knocked;
+/* The replicated phase is a reference to one of the static enum items.
+ * KnockoutPhaseDescription derives from EnumItem -> Identified, so each item
+ * carries an Id string at +0x10 (when populated) and the enum Index at +0x18.
+ * The phase is authoritative when it resolves:
+ *   Id/Index match <KnockedOut>   -> down
+ *   any other resolved phase      -> not down (DelayAfterRevive is the short
+ *                                    post-revive window and must not filter)
+ *   phase missing/unresolvable    -> fall back to the end timestamps below
+ *
+ * KnockoutEndTs and ReviveEndTs are the down timers. KnockdownEndTs is the
+ * short ragdoll produced by a car hit: the player stays a valid aim target, so
+ * it is recorded for diagnostics and never contributes to "down". Timestamps
+ * are trusted only when they are plausible Unix milliseconds close to the
+ * local clock; another base leaves the body unknown instead of guessing. A
+ * filter only acts on positive evidence, so unknown is never knocked.
+ *
+ * The phase class has three static reference fields, laid out in metadata
+ * order:
+ *   +0x00  <Enum>k__BackingField        (Framework.Replication.Enum.Enum<T>)
+ *   +0x08  <KnockedOut>k__BackingField  (KnockoutPhaseDescription)
+ *   +0x10  <DelayAfterRevive>k__BackingField
+ * The replicated field can hand back an equivalent instance rather than the
+ * exact static pointer, so the index comparison uses the KnockedOut item's
+ * Index instead of pointer identity. */
+static uint64_t g_knocked_phase_statics;
+static int32_t  g_knocked_out_index = -1;
+static int      g_knockout_logged;
+static int      g_knockout_chain_logged;
+static unsigned g_knockout_seen;
+static DWORD    g_knockout_scan_at;
+
+static int contains_nocase(const char* hay, const char* needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    const size_t n = strlen(needle);
+    for (const char* p = hay; *p; ++p) {
+        size_t i = 0;
+        while (i < n && p[i]) {
+            char a = p[i], b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            ++i;
+        }
+        if (i == n) return 1;
     }
-    char id[32];
-    uint64_t str = rr_u64(item + RR_OFF_IDENTIFIED_ID);
-    if (PL(str) && u_string(str, id, sizeof(id)))
-        return strcmp(id, "KnockedOut") == 0;
     return 0;
+}
+
+static int64_t unix_now_ms(void) {
+    FILETIME ft;
+    ULARGE_INTEGER u;
+    GetSystemTimeAsFileTime(&ft);
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    return (int64_t)((u.QuadPart - 116444736000000000ULL) / 10000ULL);
+}
+
+/* Same read, but distinguishes an unreadable value from a stored zero. A
+ * knockout timer of zero and a missing timer mean different things. */
+static int prim_long_read(uint64_t owner, unsigned off, int64_t* out) {
+    uint64_t ref = rr_u64(owner + off);
+    int64_t v = 0;
+    if (!PL(ref) || !rr_read(ref + RR_OFF_PRIM_VALUE, &v, sizeof v)) return 0;
+    if (out) *out = v;
+    return 1;
+}
+
+static int ts_active(int64_t ts, int64_t now) {
+    const int64_t limit = 15 * 60 * 1000; /* a wild clock skew is not evidence */
+    return ts > 1000000000000LL && ts > now && ts - now <= limit;
+}
+
+static int enum_item_index(uint64_t item, int32_t* out) {
+    int32_t v = -1;
+    if (!PL(item) || !out) return 0;
+    if (!rr_read(item + RR_OFF_ENUM_INDEX, &v, sizeof v)) return 0;
+    if (v < 0 || v > 255) return 0;
+    *out = v;
+    return 1;
+}
+
+static int32_t knockout_out_index(uint64_t item) {
+    uint64_t knocked, cls;
+    int32_t idx = -1;
+
+    if (g_knocked_out_index >= 0) return g_knocked_out_index;
+    if (!PL(g_knocked_phase_statics)) {
+        cls = u_klass(item);
+        if (!(PL(cls) && u_is(item, "KnockoutPhaseDescription"))) {
+            /* The value object's class name is the cheap authoritative check.
+             * Only fall back to the image class tables when it does not match
+             * (the phase instances are shared statics, so their Il2CppClass*
+             * is not always exposed through the object header during a
+             * re-registration). Throttle the sweep so a miss cannot hitch
+             * the Present thread every frame. */
+            DWORD now = GetTickCount();
+            cls = 0;
+            if (g_knockout_scan_at == 0 ||
+                now - g_knockout_scan_at >= 2000) {
+                g_knockout_scan_at = now;
+                cls = il2cpp_api_class_scan("KnockoutPhaseDescription");
+            }
+            if (!PL(cls)) return -1;
+        }
+        g_knocked_phase_statics = u_static_fields(cls);
+    }
+    if (!PL(g_knocked_phase_statics)) return -1;
+
+    knocked = rr_u64(g_knocked_phase_statics + RR_OFF_KNOCKED_OUT_STATIC);
+    if (!enum_item_index(knocked, &idx)) {
+        if (!g_knockout_logged) {
+            g_knockout_logged = 1;
+            dlog("knockout: statics=0x%llX slot +0x%X unresolved item=0x%llX",
+                 (unsigned long long)g_knocked_phase_statics,
+                 RR_OFF_KNOCKED_OUT_STATIC, (unsigned long long)knocked);
+        }
+        return -1;
+    }
+    g_knocked_out_index = idx;
+    if (!g_knockout_logged) {
+        g_knockout_logged = 1;
+        dlog("knockout: statics=0x%llX knocked=0x%llX index=%d",
+             (unsigned long long)g_knocked_phase_statics,
+             (unsigned long long)knocked, idx);
+    }
+    return idx;
+}
+
+/* Match only down phases. "knockdown" is deliberately absent: it names the
+ * car-hit ragdoll and must stay targetable. */
+static int knockout_down_id(const char* id) {
+    return id && (contains_nocase(id, "knockedout") ||
+                  contains_nocase(id, "knocked_out") ||
+                  contains_nocase(id, "knocked out") ||
+                  contains_nocase(id, "knockout") ||
+                  contains_nocase(id, "knock_out") ||
+                  contains_nocase(id, "downed"));
+}
+
+/* -1 unknown, 0 not down, 1 down. This reads the *label* only: the replicated
+ * phase description records what the last knockout event was. The server can
+ * leave that label on a body after a revive, so it must never decide the state
+ * on its own - knockout_common_state() below treats the end timestamps as the
+ * live window and only falls back to this label when the timers are missing. */
+static int knockout_primitive_state(uint64_t prim, unsigned* src) {
+    uint64_t item, idstr;
+    char pid[64] = {0};
+    int32_t actual = -1;
+    int32_t knocked;
+    int have_index, have_id;
+
+    if (!PL(prim)) return -1;
+    item = rr_u64(prim + RR_OFF_PRIM_VALUE);
+    if (!PL(item)) return -1;
+    have_index = enum_item_index(item, &actual);
+    idstr = rr_u64(item + RR_OFF_IDENTIFIED_ID);
+    have_id = PL(idstr) && u_string(idstr, pid, sizeof pid) > 0;
+
+    /* Log each distinct phase index/id once. This proves what the replicated
+     * field carries without flooding the discovery log. */
+    if (have_index && actual < 32 && !(g_knockout_seen & (1u << actual))) {
+        char cn[96] = {0};
+        g_knockout_seen |= 1u << actual;
+        u_class_name(u_klass(item), cn, sizeof(cn));
+        dlog("knockout: phase index=%d item=0x%llX id='%s' class='%s'",
+             actual, (unsigned long long)item, have_id ? pid : "?", cn);
+    }
+
+    if (have_id && knockout_down_id(pid)) {
+        if (src) *src |= RR_DOWN_SRC_PHASE_ID;
+        return 1;
+    }
+    if (have_index) {
+        knocked = knockout_out_index(item);
+        if (knocked >= 0) {
+            if (actual == knocked) {
+                if (src) *src |= RR_DOWN_SRC_PHASE_INDEX;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    if (have_id) return 0;   /* a named phase that is not a down phase */
+    return -1;
+}
+
+/* -1 unreadable, 0 not a knockout animation, 1 a knockout animation.
+ *
+ * AnimatorState is the animation the replicated character is actually playing,
+ * and it is the only source that is current in both directions: a knocked body
+ * plays KnockoutOut / KnockoutIn* / KnockdownInKnockout, while a revived body
+ * is back in Idle/Movement even though KnockoutPhase still carries the last
+ * knockout label (the enum has no "standing" item, so the label is simply not
+ * cleared). Car-hit ragdolls play KnockdownForward/Backward and must stay
+ * targetable; those ids contain no "knockout" substring. */
+static int knockout_animator_state(uint64_t common, unsigned* src) {
+    uint64_t prim = rr_u64(common + RR_OFF_COMMON_ANIMATOR_STATE);
+    uint64_t item, idstr;
+    char id[96] = {0};
+    int down;
+
+    if (!PL(prim)) return -1;
+    item = rr_u64(prim + RR_OFF_PRIM_VALUE);
+    if (!PL(item)) return -1;
+    idstr = rr_u64(item + RR_OFF_IDENTIFIED_ID);
+    if (!PL(idstr) || u_string(idstr, id, sizeof id) <= 0 || !id[0]) return -1;
+    /* A numeric identifier ("17") cannot prove which animation is playing;
+     * only a named state can be compared against the knockout names. */
+    {
+        int named = 0;
+        for (const char* q = id; *q; ++q) {
+            char c = *q;
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { named = 1; break; }
+        }
+        if (!named) return -1;
+    }
+
+    down = knockout_down_id(id);
+    /* Log every distinct animator id once: this proves which string the game
+     * replicates for a downed body and which one it shows after the revive. */
+    {
+        static char seen[16][48];
+        static int nseen;
+        int known = 0;
+        for (int i = 0; i < nseen; ++i)
+            if (!strcmp(seen[i], id)) { known = 1; break; }
+        if (!known && nseen < 16) {
+            int32_t index = -1;
+            int have_index = enum_item_index(item, &index);
+            snprintf(seen[nseen], sizeof(seen[0]), "%s", id);
+            ++nseen;
+            dlog("knockout: animator id='%s' index=%d%s", id, have_index ? index : -1,
+                 down ? " (down)" : "");
+        }
+    }
+    if (down) {
+        if (src) *src |= RR_DOWN_SRC_ANIM;
+        return 1;
+    }
+    return 0;
+}
+
+/* One body's down state. Four replicated sources carry it:
+ *   KnockoutEndTs / ReviveEndTs / KnockdownEndTs - the running windows
+ *   AnimatorState  - the animation currently playing (KnockoutOut, Idle, ...)
+ *   KnockoutPhase  - the label of the last knockout event (knocked_out,
+ *                    delay_after_revive, ...)
+ *   KnockoutModel._endTs - the same window on the model copy
+ * The timers lead. A replicated end timestamp in the future is the only source
+ * that is current in both directions: the server sets it when the body goes
+ * down and clears it when the revive completes. Field evidence: knocked bodies
+ * carry a live KnockoutEndTs or KnockdownEndTs (~now + a few seconds) while a
+ * revived body has all three slots cleared to 0, so "any live window" is the
+ * down state and "all windows cleared" is up.
+ *
+ * The animator state is a positive source only. A downed remote often reports
+ * a standing animation id (idle / movement) while it lies on the ground, so an
+ * idle animator must never clear a live timer. It is still trusted when it
+ * names a knockout animation and no timer replicated yet.
+ *
+ * The phase label alone is the last resort. It is not cleared on revive (the
+ * enum has no "standing" item) and used to keep every revived player filtered
+ * by "ignore downed players", so it only decides when no timer slot is
+ * readable at all. */
+static int knockout_common_state(uint64_t common, unsigned* src,
+                                 int64_t* ko_out, int64_t* rv_out, int64_t* kd_out) {
+    uint64_t prim;
+    unsigned psrc = 0, asrc = 0;
+    int phase, anim, state;
+    int64_t ko = 0, rv = 0, kd = 0;
+    int have_ko = 0, have_rv = 0, have_kd = 0;
+    const int64_t now = unix_now_ms();
+
+    if (src) *src = 0;
+    if (ko_out) *ko_out = 0;
+    if (rv_out) *rv_out = 0;
+    if (kd_out) *kd_out = 0;
+    if (!PL(common)) return -1;
+
+    prim = rr_u64(common + RR_OFF_COMMON_KNOCKOUT_PHASE);
+    if (!g_knockout_chain_logged) {
+        uint64_t item = PL(prim) ? rr_u64(prim + RR_OFF_PRIM_VALUE) : 0;
+        g_knockout_chain_logged = 1;
+        dlog("knockout: common=0x%llX phase=0x%llX item=0x%llX",
+             (unsigned long long)common, (unsigned long long)prim,
+             (unsigned long long)item);
+    }
+    phase = knockout_primitive_state(prim, &psrc);
+    anim = knockout_animator_state(common, &asrc);
+
+    have_ko = prim_long_read(common, RR_OFF_COMMON_KNOCKOUT_END_TS, &ko);
+    have_rv = prim_long_read(common, RR_OFF_COMMON_REVIVE_END_TS, &rv);
+    have_kd = prim_long_read(common, RR_OFF_COMMON_KNOCKDOWN_END_TS, &kd);
+
+    if (have_ko && ts_active(ko, now)) {
+        state = 1;
+        if (src) *src |= RR_DOWN_SRC_KO_TS;
+    } else if (have_rv && ts_active(rv, now)) {
+        state = 1;
+        if (src) *src |= RR_DOWN_SRC_REVIVE_TS;
+    } else if (have_kd && ts_active(kd, now)) {
+        state = 1;
+        if (src) *src |= RR_DOWN_SRC_KNOCKDOWN_TS;
+    } else if (anim == 1) {
+        /* A knockout animation with no live window: the timer primitive has
+         * not replicated yet, the animation has. */
+        state = 1;
+        if (src) *src |= asrc;
+    } else if (anim == 0 || have_ko || have_rv || have_kd) {
+        /* An idle/movement animator, or every readable window already cleared:
+         * the revive completed and the phase label is stale. */
+        state = 0;
+    } else {
+        state = phase;
+        if (state > 0 && src) *src |= psrc;
+    }
+
+    if (ko_out) *ko_out = ko;
+    if (rv_out) *rv_out = rv;
+    if (kd_out) *kd_out = kd;
+    return state;
+}
+
+/* Fallback for a character whose common data has not replicated yet. The
+ * model carries its own end timestamp, so the same rule applies: the timer
+ * decides and the phase label is only used when the timer slot is missing. */
+static int knockout_model_state(uint64_t character, unsigned* src) {
+    uint64_t km = rr_u64(character + RR_OFF_CHAR_KNOCKOUT);
+    int64_t end = 0;
+    unsigned msrc = 0;
+    int phase;
+    if (!PL(km) || !u_is(km, "KnockoutModel")) return -1;
+    if (prim_long_read(km, RR_OFF_KNOCKOUT_END_TS, &end)) {
+        if (ts_active(end, unix_now_ms())) {
+            if (src) *src |= RR_DOWN_SRC_MODEL;
+            return 1;
+        }
+        return 0;
+    }
+    phase = knockout_primitive_state(rr_u64(km + RR_OFF_KNOCKOUT_PHASE), &msrc);
+    if (phase > 0 && src) *src |= RR_DOWN_SRC_MODEL | msrc;
+    return phase;
+}
+
+/* Full classification for one body. The model primitive covers a freshly
+ * spawned character whose common copy has not arrived yet. */
+static int knockout_classify(uint64_t character, uint64_t common, unsigned* src,
+                             int64_t* ko, int64_t* rv, int64_t* kd) {
+    int state = knockout_common_state(common, src, ko, rv, kd);
+    if (state < 0) {
+        int ms = knockout_model_state(character, src);
+        if (ms >= 0) state = ms;
+    }
+    return state;
 }
 
 static void fill_entry(ENT_CACHE* c, uint64_t p) {
@@ -1924,6 +2345,7 @@ static void fill_entry(ENT_CACHE* c, uint64_t p) {
     c->obj = p;
     c->armor = -1;
     c->crouch = -1;
+    c->knocked_state = -1;
     c->vehicle_id = -1;
     c->local = PL(rr_u64(p + RR_OFF_CHAR_PBM));
 
@@ -1939,6 +2361,7 @@ static void fill_entry(ENT_CACHE* c, uint64_t p) {
     }
     memcpy(&c->id, head + RR_OFF_CHAR_ID, 4);
     memcpy(&c->tr, head + RR_OFF_CHAR_TRANSFORM, 8);
+    c->tr_server = c->tr;
     /* SkeletonModel is at +0x138, outside the 0x60-byte header read. */
     c->skel = rr_u64(p + RR_OFF_CHAR_SKELETON);
     /* Prefer the interpolated model for transform and skeleton: its position is
@@ -1947,10 +2370,16 @@ static void fill_entry(ENT_CACHE* c, uint64_t p) {
     {
         uint64_t sim = sim_for_server(p);
         if (PL(sim)) {
+            int32_t sim_id = -1;
             uint64_t tr = rr_u64(sim + RR_OFF_CHAR_TRANSFORM);
             uint64_t sk = rr_u64(sim + RR_OFF_CHAR_SKELETON);
-            if (PL(tr)) c->tr = tr;
-            if (PL(sk)) c->skel = sk;
+            rr_read(sim + RR_OFF_CHAR_ID, &sim_id, sizeof(sim_id));
+            /* A recycled pair must not lend another character's rig or
+             * transform; the id is the only identity the sim copy carries. */
+            if (sim_id == c->id) {
+                if (PL(tr)) { c->tr = tr; c->tr_sim = tr; }
+                if (PL(sk)) c->skel = sk;
+            }
         }
     }
     if (!c->local || br_get()->show_self) {
@@ -1976,7 +2405,17 @@ static void fill_entry(ENT_CACHE* c, uint64_t p) {
              * that would otherwise appear as stationary markers.
              */
             if (!c->role[0]) { c->obj = 0; return; }
-            c->knocked = knockout_phase_is_knocked(common);
+            {
+                unsigned ksrc = 0;
+                int64_t ko = 0, rv = 0, kd = 0;
+                int kstate = knockout_classify(p, common, &ksrc, &ko, &rv, &kd);
+                c->knocked = kstate > 0;
+                c->knocked_state = kstate;
+                c->knocked_src = ksrc;
+                c->ko_end = ko;
+                c->rv_end = rv;
+                c->kd_end = kd;
+            }
             /* The item in hands is replicated for remote characters. */
             ref = rr_u64(common + RR_OFF_COMMON_ITEM_IN_HANDS);
             desc = PL(ref) ? rr_u64(ref + RR_OFF_REF_VALUE) : 0;
@@ -2272,6 +2711,16 @@ static HANDLE rr_spawn(LPTHREAD_START_ROUTINE fn, void* arg) {
     return h;
 }
 
+/* Discovery runs from the Present hook in this host, so a heap walk there
+ * freezes the picture: rr_int.log holds passes of two to eleven seconds at
+ * every scene change, and Windows logged the game as an unresponsive window.
+ * Every unbounded search reachable from the pump is time-sliced instead, and
+ * the slice is advanced from game_pump() one frame at a time. */
+#define RR_PUMP_SLICE_MS 2
+static const char*   g_pump_step = "idle";
+static void scene_job_step(DWORD deadline);
+static void scene_job_abort(DWORD retry_ms);
+
 static int scan_window(uint64_t lo, uint64_t hi) {
     if (lo >= hi) return 0;
     LONG before = g_scan_idx;          /* the shared counter is the tally */
@@ -2330,6 +2779,11 @@ static int instance_scan(uint64_t lo, uint64_t hi) {
         return 0;
     }
     if (g_k_world) return 0; /* wait for the current world's roster */
+    /* The frame thread never sweeps the heap: a full-roster fallback there is
+     * seconds of frozen picture. The world is resolved by entry_roots (Game
+     * object manager) and the dictionary path above; this sweep remains for
+     * the standalone threaded host, where it runs off the render thread. */
+    if (g_no_threads) return 0;
     /* Authoritative path: the game's own roster dictionary. Object scanning is
      * only the fallback - it also finds pre-allocated, not-spawned characters,
      * which show up as markers on people who are not in the world. */
@@ -2401,9 +2855,16 @@ static void scan_pass(void) {
     }
     /* The live world dictionary is cheap to read. Refresh it promptly so
      * characters entering replication range don't wait four seconds to
-     * appear; keep the slower interval for the heap-scan fallback. */
+     * appear; keep the slower interval for the heap-scan fallback. The
+     * in-process host also wakes often while the world is missing: that is
+     * the window where entry_roots re-detects a scene, and a four-second
+     * wait there is what the player sees as a late ESP. */
     now = GetTickCount();
-    if (now - last_wake < (PL(g_world) && g_ncache > 0 ? 500u : 4000u)) return;
+    {
+        DWORD wake = (PL(g_world) && g_ncache > 0) ? 500u
+                   : (g_no_threads ? 250u : 4000u);
+        if (now - last_wake < wake) return;
+    }
     last_wake = now;
     for (;;) {
         /* Without a world anchor the fallback scan cannot produce a roster, so
@@ -2414,11 +2875,12 @@ static void scan_pass(void) {
         full = (PL(g_world) || g_ncache > 0) &&
                ((now - last_full >= (g_no_threads ? 300000u : 40000u)) || g_ncache == 0);
 
-        if (now - last_entry_scan >= 8000) {
+        if (now - last_entry_scan >= (g_no_threads && !PL(g_world) ? 500u : 8000u)) {
             ENTRY_ROOTS roots;
             DWORD t_entry = GetTickCount();
             int roots_ok;
             last_entry_scan = now;
+            g_pump_step = "entry";
             roots_ok = entry_roots(&roots);
             dlog("pass: entry_roots=%d after %lu ms", roots_ok,
                  (unsigned long)(GetTickCount() - t_entry));
@@ -2426,17 +2888,15 @@ static void scan_pass(void) {
                 last_entry_success = now;
                 entry_seen = 1;
                 if (roots.world != g_world) {
-                    if (g_cs_ready) EnterCriticalSection(&g_cache_cs);
-                    g_ncache = 0;
-                    g_nvehicles = 0;
-                    if (g_cs_ready) LeaveCriticalSection(&g_cache_cs);
-                    /* Poses and view mappings belong to the previous scene; a
-                     * recycled object address must not reuse its old anchor. */
-                    memset(g_motion, 0, sizeof(g_motion));
+                    /* Poses, view mappings and every loot address belong to the
+                     * previous scene; a recycled object address must not reuse
+                     * its old anchor or receive a loot write. */
+                    reset_scene_caches();
                     g_world = roots.world;
                     g_k_world = u_klass(roots.world);
                     InterlockedExchange64((volatile LONG64*)&g_views_updater, 0);
                     InterlockedExchange64((volatile LONG64*)&g_aim_updater, 0);
+                    scene_job_abort(0);
                     g_cam_obj = 0;
                     last_battle_scan = now - 30000;
                     full = 1;
@@ -2465,19 +2925,16 @@ static void scan_pass(void) {
             /* Keep the old address as the hint: find_world_instance() looks
              * near it first instead of sweeping the heap. */
             uint64_t was = g_world;
-            if (g_cs_ready) EnterCriticalSection(&g_cache_cs);
-            g_ncache = 0;
-            g_nvehicles = 0;
-            if (g_cs_ready) LeaveCriticalSection(&g_cache_cs);
-            memset(g_motion, 0, sizeof(g_motion));
+            reset_scene_caches();
             g_cam_obj = 0;
             g_world = 0;
             if (PL(was)) g_saved_world = was;
+            scene_job_abort(0);
             /* The sweep is rate-limited. entry_roots above is the fast path that
              * notices the next scene, and this pass may run inside a frame: a
              * heap walk every pass would hold the picture still for seconds. */
             if (!last_heap_world) last_heap_world = now - heap_world_wait;
-            if (now - last_heap_world >= heap_world_wait) {
+            if (!g_no_threads && now - last_heap_world >= heap_world_wait) {
                 DWORD t_heap = GetTickCount();
                 last_heap_world = now;
                 find_heap_regions();
@@ -2496,8 +2953,19 @@ static void scan_pass(void) {
 
         if (full) {
             last_full = now;
-            find_heap_regions();                 /* VAD walk + all regions */
+            g_pump_step = "full";
+            /* Region enumeration is a VAD walk (60-170 ms in the log). The
+             * dictionary path does not need it, so the frame thread skips it
+             * and keeps the regions resolved once at init. */
+            if (!g_no_threads) find_heap_regions();   /* VAD walk + all regions */
             instance_scan(0, 0);
+        } else if (PL(g_world)) {
+            /* Membership refresh from the world dictionary. One pass over the
+             * roster instead of rescanning the allocator regions that used to
+             * hold characters, and a player who just streamed in appears on
+             * the next pass rather than on the next 40 s full scan. */
+            g_pump_step = "roster";
+            cache_from_world();
         } else if (g_ninst_regions > 0) {
             /* Fast path: only the regions that held instances last time. */
             g_scan_idx = 0;
@@ -2522,9 +2990,10 @@ static void scan_pass(void) {
         now = GetTickCount();
         if (PL(g_world) && now - last_hide_scan >= 500) {
             last_hide_scan = now;
+            g_pump_step = "hide";
             cache_hide_objects();
         }
-        if (!g_ncache && g_k_world && now - last_world_scan >= 2000 &&
+        if (!g_no_threads && !g_ncache && g_k_world && now - last_world_scan >= 2000 &&
             (!entry_seen || now - last_entry_success >= 12000) &&
             now - last_heap_world >= heap_world_wait) {
             last_world_scan = now;
@@ -2532,33 +3001,44 @@ static void scan_pass(void) {
             find_heap_regions();
             uint64_t current = find_world_instance();
             if (PL(current) && current != g_world) {
+                reset_scene_caches();
                 g_world = current;
-                if (g_cs_ready) EnterCriticalSection(&g_cache_cs);
-                g_nvehicles = 0;
-                if (g_cs_ready) LeaveCriticalSection(&g_cache_cs);
                 instance_scan(0, 0);
                 last_battle_scan = GetTickCount() - 30000;
                 last_camera_scan = GetTickCount() - 5000;
             }
         }
+        /* Optional world caches keep their own timers: a roster pass must not
+         * starve loot or vehicles, and each of these is a bounded dictionary
+         * walk (the multi-second stalls came from heap sweeps, which no longer
+         * run here). */
         int scan_vehicles = br_get()->vehicle_chams || br_get()->show_vehicle_markers;
 #ifdef RR_PORT_DIAGNOSTICS
         scan_vehicles |= br_get()->show_vehicles;
 #endif
-        if (scan_vehicles) cache_vehicles();
-        if ((br_get()->show_loot || br_get()->show_loot_nodes) && now - last_loot_scan >= 2000) {
+        if (scan_vehicles) {
+            g_pump_step = "vehicles";
+            cache_vehicles();
+        }
+        if ((br_get()->show_loot || br_get()->show_loot_nodes) &&
+            now - last_loot_scan >= 2000) {
             last_loot_scan = now;
+            g_pump_step = "loot";
             if (br_get()->show_loot) cache_loot(1);
             if (br_get()->show_loot_nodes) cache_loot(2);
         }
 
-        if ((br_get()->show_containers || br_get()->show_doors || br_get()->show_dropped_loot || br_get()->show_vehicle_loot) && now - last_markers_scan >= 2000) {
+        if ((br_get()->show_containers || br_get()->show_doors || br_get()->show_dropped_loot || br_get()->show_vehicle_loot) &&
+            now - last_markers_scan >= 2000) {
             last_markers_scan = now;
+            g_pump_step = "markers";
             cache_world_markers();
         }
         /* Keep a separate timer: the item/rarity scan already uses last_loot_scan. */
-        if ((br_get()->show_loot || br_get()->show_loot_nodes) && now - last_loot_entities_scan >= 2000) {
+        if ((br_get()->show_loot || br_get()->show_loot_nodes) &&
+            now - last_loot_entities_scan >= 2000) {
             last_loot_entities_scan = now;
+            g_pump_step = "lootents";
             cache_loot_entities();
         }
 
@@ -2572,8 +3052,9 @@ static void scan_pass(void) {
         if (PL(g_aim_updater) && (rr_u64(g_aim_updater + RR_OFF_AIM_BATTLE) != g_battle ||
             !class_named(rr_u64(g_aim_updater), "BattleAimTargetUpdater")))
             InterlockedExchange64((volatile LONG64*)&g_aim_updater, 0);
-        if (PL(g_world) && (!PL(g_battle) || rr_u64(g_battle + RR_OFF_BATTLE_WORLD) != g_world ||
-            !PL(g_views_updater) || !PL(g_aim_updater)) &&
+        if (!g_no_threads && PL(g_world) &&
+            (!PL(g_battle) || rr_u64(g_battle + RR_OFF_BATTLE_WORLD) != g_world ||
+             !PL(g_views_updater) || !PL(g_aim_updater)) &&
             now - last_battle_scan >= 5000 &&
             InterlockedCompareExchange(&g_battle_scan_busy, 1, 0) == 0) {
             last_battle_scan = now;
@@ -2602,8 +3083,9 @@ static void scan_pass(void) {
         }
         int camera_state = camera_near_local(g_cam_obj);
         now = GetTickCount();
-        if (g_ncache && camera_state == 0 && now - last_camera_scan >= 5000) {
+        if (!g_no_threads && g_ncache && camera_state == 0 && now - last_camera_scan >= 5000) {
             last_camera_scan = now;
+            g_pump_step = "camera";
             find_heap_regions(); /* scene changes can allocate new regions */
             g_cam_obj = find_camera_scan();
             camera_state = camera_near_local(g_cam_obj);
@@ -2626,8 +3108,21 @@ static DWORD WINAPI scan_worker(LPVOID p) {
     return 0;
 }
 
-/* One discovery pass, for a host that cannot own a thread. */
-void game_pump(void) { if (g_no_threads) scan_pass(); }
+/* One discovery pass, for a host that cannot own a thread. The pass itself is
+ * bounded by design: no heap sweep runs here (the resumable scene job does the
+ * searching in slices), only dictionary reads. */
+void game_pump(void) {
+    DWORD t0, dt;
+    if (!g_no_threads) return;
+    t0 = GetTickCount();
+    g_pump_step = "job";
+    scene_job_step(t0 + RR_PUMP_SLICE_MS);
+    g_pump_step = "scan";
+    scan_pass();
+    dt = GetTickCount() - t0;
+    if (dt >= 20)
+        dlog("pump slow: %lu ms at %s", (unsigned long)dt, g_pump_step);
+}
 
 /* Camera scan. */
 
@@ -3048,6 +3543,164 @@ static uint64_t scene_search(const BATTLE_SCAN* scan, uint64_t needle, int updat
 static uint64_t find_battle_for_world(const BATTLE_SCAN* scan) { return scene_search(scan,scan->world,0); }
 static uint64_t find_views_updater(const BATTLE_SCAN* scan, uint64_t battle) { return scene_search(scan,battle,1); }
 
+/* ---- resumable scene search ---------------------------------------------
+ * scene_search() above is a full sweep: pass 0 covers the gigabyte around the
+ * needle, pass 1 the rest of the heap. Called from the Present hook that
+ * sweep holds the picture for seconds at exactly the moments a location is
+ * loading. The in-process host therefore advances the identical search here
+ * in short slices, resuming at the last region and address, and publishes a
+ * candidate only after its class and owner validate.
+ *
+ * Stage 1 finds the battle model, 2 the BattleEntitiesUpdater (camera, time),
+ * 3 the BattleAimTargetUpdater (Cinemachine brain used by the camera aim).
+ */
+typedef struct {
+    int      active;
+    int      stage;      /* 0 idle, 1 battle, 2 views, 3 aim */
+    int      pass;       /* 0 near window, 1 rest of the heap */
+    int      region;     /* next region index */
+    uint64_t addr;       /* first unread address, 0 = region not started */
+    uint64_t needle;
+    uint64_t world;
+    DWORD    retry_at;   /* earliest next start after a dry sweep */
+} SCENE_JOB;
+
+static SCENE_JOB g_scene_job;
+
+static void scene_job_abort(DWORD retry_ms) {
+    g_scene_job.active = 0;
+    g_scene_job.stage = 0;
+    g_scene_job.pass = 0;
+    g_scene_job.region = 0;
+    g_scene_job.addr = 0;
+    g_scene_job.needle = 0;
+    g_scene_job.retry_at = GetTickCount() + retry_ms;
+}
+
+/* The stage whose object is still missing, or 0 when everything validates.
+ * A stage is only requested while a feature that reads it is on: with aim,
+ * skeletons and chams all off, the two updaters are dead weight and a sweep
+ * would tax every frame for nothing. Turning the feature on starts the search
+ * on the next frame. */
+static int scene_job_needed(void) {
+    if (!PL(g_world)) return 0;
+    /* An empty roster draws nothing, so no consumer reads the views; menus and
+     * loading screens therefore never start a sweep. */
+    if (g_ncache == 0) return 0;
+    if (!PL(g_battle) || rr_u64(g_battle + RR_OFF_BATTLE_WORLD) != g_world) return 1;
+    if ((br_get()->show_skeleton || br_get()->cham_on ||
+         br_get()->vehicle_chams || br_get()->aim_enabled) &&
+        !views_updater_valid(g_views_updater, g_battle)) return 2;
+    /* The ESP needs the brain lens too, and the payload runs with threads off,
+     * so the aim updater is the only route to CinemachineBrain. */
+    const int esp_on = br_get()->enabled || br_get()->show_box ||
+                       br_get()->show_skeleton || br_get()->show_name ||
+                       br_get()->cham_on || br_get()->vehicle_chams;
+    if ((br_get()->aim_enabled || br_get()->trigger_enabled || esp_on) &&
+        (!PL(g_aim_updater) || rr_u64(g_aim_updater + RR_OFF_AIM_BATTLE) != g_battle ||
+         !class_named(rr_u64(g_aim_updater), "BattleAimTargetUpdater"))) return 3;
+    return 0;
+}
+
+static void scene_job_begin(int stage) {
+    SCENE_JOB* j = &g_scene_job;
+    j->active = 1;
+    j->stage = stage;
+    j->pass = 0;
+    j->region = 0;
+    j->addr = 0;
+    j->needle = (stage == 1) ? g_world : g_battle;
+    j->world = g_world;
+    j->retry_at = 0;
+    dlog("scene job: stage=%d needle=0x%llX regions=%d",
+         stage, (unsigned long long)j->needle, g_nregions);
+}
+
+/* Public from the game thread: called once per presented frame. */
+static void scene_job_publish(int stage, uint64_t found) {
+    if (stage == 1) InterlockedExchange64((volatile LONG64*)&g_battle, (LONG64)found);
+    else if (stage == 2) InterlockedExchange64((volatile LONG64*)&g_views_updater, (LONG64)found);
+    else InterlockedExchange64((volatile LONG64*)&g_aim_updater, (LONG64)found);
+    dlog("scene job: stage=%d found=0x%llX", stage, (unsigned long long)found);
+    scene_job_abort(0);
+}
+
+/* Scan [lo, hi) until the deadline. Returns a validated candidate, or 0 with
+ * job->addr holding the next unread address (0 when the range is done). */
+static uint64_t scene_job_scan(SCENE_JOB* j, uint64_t lo, uint64_t hi, DWORD deadline) {
+    uint8_t buf[0x10000];
+    const uint64_t off = (j->stage == 3) ? RR_OFF_AIM_BATTLE :
+                         (j->stage == 2) ? RR_OFF_VIEWS_BATTLE : RR_OFF_BATTLE_WORLD;
+    while (lo < hi) {
+        if ((LONG)(GetTickCount() - deadline) >= 0) { j->addr = lo; return 0; }
+        size_t n = (size_t)((hi - lo) < sizeof(buf) ? (hi - lo) : sizeof(buf));
+        if (rr_read(lo, buf, n)) {
+            for (size_t i = 0; i + 8 <= n; i += 8) {
+                uint64_t value;
+                /* The hit validation costs several reads, and a chunk can hold
+                 * an array of references to the needle; keep the slice honest
+                 * instead of trusting the 64 KB grain alone. */
+                if ((i & 0xFFFu) == 0 && (LONG)(GetTickCount() - deadline) >= 0) {
+                    j->addr = lo + i;
+                    return 0;
+                }
+                memcpy(&value, buf + i, 8);
+                if (value != j->needle || lo + i < off) continue;
+                uint64_t obj = lo + i - off;
+                int valid = j->stage == 3
+                    ? (class_named(rr_u64(obj), "BattleAimTargetUpdater") &&
+                       class_named(rr_u64(rr_u64(obj + RR_OFF_AIM_BRAIN)), "CinemachineBrain"))
+                    : j->stage == 2
+                    ? (views_updater_valid(obj, j->needle) && PL(rr_u64(obj + RR_OFF_VIEWS_CHARACTERS)))
+                    : (class_named(rr_u64(obj), "BattleEntitiesModel") && PL(rr_u64(obj + RR_OFF_BATTLE_SLOTS)));
+                if (valid && j->world == g_world) return obj;
+            }
+        }
+        lo += n;
+    }
+    j->addr = 0;
+    return 0;
+}
+
+static void scene_job_step(DWORD deadline) {
+    SCENE_JOB* j = &g_scene_job;
+    DWORD now = GetTickCount();
+
+    if (j->active && (j->world != g_world || !PL(j->needle))) scene_job_abort(0);
+    if (!j->active) {
+        if ((LONG)(now - j->retry_at) < 0) return;
+        int stage = scene_job_needed();
+        if (!stage) return;
+        scene_job_begin(stage);
+    } else if (j->stage != scene_job_needed()) {
+        /* Resolved by another route while the slice was pending. */
+        scene_job_abort(0);
+        return;
+    }
+
+    const uint64_t nearlo = j->needle > 0x40000000ULL ? j->needle - 0x40000000ULL : 0;
+    const uint64_t nearhi = j->needle + 0x40000000ULL;
+    while (j->region < g_nregions) {
+        uint64_t lo = g_regions[j->region].base;
+        uint64_t hi = lo + g_regions[j->region].size;
+        if (j->pass == 0) { if (lo < nearlo) lo = nearlo; if (hi > nearhi) hi = nearhi; }
+        else if (lo >= nearlo && hi <= nearhi) { ++j->region; j->addr = 0; continue; }
+        if (hi <= lo || hi - lo < 8) { ++j->region; j->addr = 0; continue; }
+        if (!j->addr || j->addr < lo || j->addr >= hi) j->addr = lo;
+        uint64_t found = scene_job_scan(j, j->addr, hi, deadline);
+        if (found) { scene_job_publish(j->stage, found); return; }
+        if (j->addr) return;                         /* out of time */
+        ++j->region;
+        j->addr = 0;
+        if ((LONG)(GetTickCount() - deadline) >= 0) return;
+    }
+    if (j->pass == 0) { j->pass = 1; j->region = 0; j->addr = 0; return; }
+    /* A dry sweep means the object is not resident (or moved out of the
+     * region list). Back off instead of taxing every frame. */
+    dlog("scene job: stage=%d not found in %d regions", j->stage, g_nregions);
+    scene_job_abort(15000);
+}
+
 static DWORD WINAPI battle_scan_worker(LPVOID p) {
     BATTLE_SCAN* scan = (BATTLE_SCAN*)p;
     uint64_t battle = scan->battle;
@@ -3147,10 +3800,9 @@ static void cache_roster_identity(ENT_CACHE* stage, int count) {
         int64_t public_id=0;
         if(PL(public_data) && PL(rr_u64(public_data)) && rr_read(public_data+RR_OFF_PRIM_VALUE,&public_id,sizeof(public_id)) && public_id>0)
             stage[j].public_id=public_id;
-        uint64_t ref = rr_u64(data + 0x30); /* BattleCharacterSlotData.Nickname */
-        uint64_t str = PL(ref) ? rr_u64(ref + RR_OFF_REF_VALUE) : 0;
+        uint64_t str = rr_u64(slot + RR_OFF_SLOT_NICKNAME);
         if (PL(str)) u_string(str, stage[j].name, sizeof(stage[j].name));
-        ref = rr_u64(data + 0x38); /* BattleCharacterSlotData.ClanTag */
+        uint64_t ref = rr_u64(data + RR_OFF_SLOT_CLAN_TAG);
         str = PL(ref) ? rr_u64(ref + RR_OFF_REF_VALUE) : 0;
         if (PL(str)) u_string(str, stage[j].clan_tag, sizeof(stage[j].clan_tag));
     }
@@ -3542,10 +4194,19 @@ static void cache_loot_entities(void) {
                 else continue;
                 pos_addr = position + offset;
                 if (!rr_read(pos_addr, &pos, sizeof(pos))) continue;
-                desc = rr_u64(obj + 0x10);
+                /* LootModel and VehicleLootModel carry <Id> (int) at +0x10,
+                 * not a description pointer. Leave desc zero so the entry keeps
+                 * the generic source name instead of dereferencing a value made
+                 * of an id and the adjacent pointer's low half. */
             } else {
-                /* Cash layout is supplied by the caller; validate its coordinates. */
-                pos_addr = obj + sources[source].pos_off;
+                /* CashLootNodeModel: _cashAmountData (pointer) at +0x10, then
+                 * <Description> at +0x18. The description owns EntityId
+                 * (+0x20) and Position (+0x24); the node itself has no
+                 * Vector3, so +0x10 must never be used as one. */
+                desc = rr_u64(obj + RR_OFF_CASH_LOOT_DESC);
+                if (!u_is(desc, "LocationCashLootNodeDescription") ||
+                    rr_i32(desc + RR_OFF_CASH_LOOT_ENTITY_ID) != id) continue;
+                pos_addr = desc + sources[source].pos_off;
                 if (!rr_read(pos_addr, &pos, sizeof(pos))) continue;
             }
             if (!isfinite(pos.x) || !isfinite(pos.y) || !isfinite(pos.z) ||
@@ -3553,7 +4214,7 @@ static void cache_loot_entities(void) {
             LOOT_ENT_CACHE* entry = &staged[total++];
             memset(entry, 0, sizeof(*entry));
             entry->pos = pos; entry->kind = sources[source].kind; entry->obj = obj; entry->id = id;
-            entry->pos_addr = pos_addr;
+            entry->pos_addr = pos_addr; entry->desc = desc;
             if (PL(desc)) u_string(rr_u64(desc + RR_OFF_DESC_NAME), entry->name, sizeof(entry->name));
             if (!entry->name[0]) snprintf(entry->name, sizeof(entry->name), "%s", sources[source].name);
         }
@@ -3743,6 +4404,9 @@ int rr_loot_vacuum(int mode, int apply, RR_V3* local_pos_out,
                    int* out_ok, int* out_skipped) {
     static LOOT_CACHE items[RR_MAX_LOOT];
     RR_V3 local_pos;
+    uint64_t world = g_world;
+    unsigned scene = g_scene_generation;
+    DWORD now = GetTickCount();
     int have_local = 0, ok = 0, skipped = 0;
     enum { MAX_WRITES = 64 };
 
@@ -3750,12 +4414,13 @@ int rr_loot_vacuum(int mode, int apply, RR_V3* local_pos_out,
     if (out_skipped) *out_skipped = 0;
     memset(&local_pos, 0, sizeof(local_pos));
     if (local_pos_out) memset(local_pos_out, 0, sizeof(*local_pos_out));
-    if (!g_cs_ready) return 0;
+    if (!g_cs_ready || !PL(world) || rr_u64(world) != g_k_world) return 0;
 
     /* The local player's transform is the destination for mode 0. */
     for (int i = 0; i < g_ncache; ++i) {
         RR_V3 p;
 
+        if (world != g_world || scene != g_scene_generation) break;
         if (!g_cache[i].local || !PL(g_cache[i].tr)) continue;
         if (!rr_read(g_cache[i].tr + RR_OFF_CTM_X, &p, sizeof(p))) continue;
         if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z)) continue;
@@ -3768,20 +4433,38 @@ int rr_loot_vacuum(int mode, int apply, RR_V3* local_pos_out,
 
     for (int kind = 0; kind < 2; ++kind) {
         const char* want = kind == 1 ? "RandomLootObjectModel" : "LootNodeModel";
-        int n;
+        int n = 0;
 
-        /* Copy under the lock; the writes below are IOCTLs and must not hold it. */
+        /* Copy under the lock; the writes below are IOCTLs and must not hold it.
+         * Only a cache published for this world and still inside the same five
+         * second window the renderer trusts may be used. */
         EnterCriticalSection(&g_cache_cs);
-        n = g_nloot[kind];
-        if (n > RR_MAX_LOOT) n = RR_MAX_LOOT;
-        memcpy(items, g_loot[kind], sizeof(LOOT_CACHE) * (size_t)n);
+        if (g_loot_world[kind] == world && (DWORD)(now - g_loot_stamp[kind]) < 5000) {
+            n = g_nloot[kind];
+            if (n > RR_MAX_LOOT) n = RR_MAX_LOOT;
+            memcpy(items, g_loot[kind], sizeof(LOOT_CACHE) * (size_t)n);
+        }
         LeaveCriticalSection(&g_cache_cs);
 
         for (int i = 0; i < n; ++i) {
             const LOOT_CACHE* e = &items[i];
             uint8_t flag = 1;
+            uint64_t desc;
 
-            if (!PL(e->obj) || !PL(e->flag_addr) || !u_is(e->obj, want)) { skipped++; continue; }
+            if (world != g_world || scene != g_scene_generation ||
+                !PL(e->obj) || !PL(e->flag_addr) ||
+                !u_is(e->obj, want)) { skipped++; continue; }
+            /* Re-check the description link the cache was built from: a scene
+             * change or a recycled heap block can leave the class name intact
+             * while the stored addresses now belong to another object. */
+            desc = rr_u64(e->obj + (kind == 1 ? 0x20 : 0x10));
+            if (!PL(e->desc) || desc != e->desc || !PL(e->pos_addr) ||
+                rr_i32(e->desc + 0x20) != e->id ||
+                e->pos_addr != e->desc + (kind == 1 ? RR_OFF_RANDOM_LOOT_POS : RR_OFF_LOOT_POS) ||
+                !u_is(e->desc, kind == 1 ? "RandomLootObjectDescription"
+                                         : "LocationLootNodeDescription")) {
+                skipped++; continue;
+            }
             if (!rr_read(e->flag_addr, &flag, 1) || flag != 0) { skipped++; continue; }
 
             if (!apply) { ok++; continue; }
@@ -3819,25 +4502,44 @@ int rr_loot_vacuum(int mode, int apply, RR_V3* local_pos_out,
  * rewritten every tick. apply 0 resolves and counts without writing.
  */
 int rr_loot_auto(int mode, int apply, int max_cm, int* out_ok, int* out_skipped) {
-    typedef struct { uint64_t obj, pos_addr, flag_addr; RR_V3 pos; int cls; } AUTO_ENT;
+    typedef struct {
+        uint64_t obj, pos_addr, flag_addr, desc;
+        RR_V3 pos;
+        int32_t id;
+        int cls;
+    } AUTO_ENT;
     enum { MAX_WRITES = 12, AUTO_RETRY_MS = 2000, RECENT = 96 };
     static AUTO_ENT list[RR_MAX_LOOT * 2 + RR_MAX_LOOT_ENTS];
     static uint64_t recent_obj[RECENT];
     static DWORD recent_at[RECENT];
+    static unsigned recent_scene;
     static int recent_pos;
     RR_V3 local_pos;
+    uint64_t world = g_world;
+    unsigned scene = g_scene_generation;
+    DWORD started = GetTickCount();
     float maxm, max2;
     int have_local = 0, ok = 0, skipped = 0, n = 0, i;
 
     if (out_ok) *out_ok = 0;
     if (out_skipped) *out_skipped = 0;
-    if (!g_cs_ready) return 0;
+    if (!g_cs_ready || !PL(world) || rr_u64(world) != g_k_world) return 0;
     if (max_cm <= 0) max_cm = 1200;
     maxm = (float)max_cm / 100.0f;
     max2 = maxm * maxm;
 
+    /* A recycled object address must not inherit the retry window of the
+     * previous scene, or freshly spawned loot stays skipped for two seconds. */
+    if (scene != recent_scene) {
+        recent_scene = scene;
+        memset(recent_obj, 0, sizeof(recent_obj));
+        memset(recent_at, 0, sizeof(recent_at));
+        recent_pos = 0;
+    }
+
     for (i = 0; i < g_ncache; ++i) {
         RR_V3 p;
+        if (world != g_world || scene != g_scene_generation) return 0;
         if (!g_cache[i].local || !PL(g_cache[i].tr)) continue;
         if (!rr_read(g_cache[i].tr + RR_OFF_CTM_X, &p, sizeof p)) continue;
         if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z)) continue;
@@ -3848,23 +4550,29 @@ int rr_loot_auto(int mode, int apply, int max_cm, int* out_ok, int* out_skipped)
     if (mode == 0 && !have_local) return 0;
 
     /* Copy the caches under the lock; every write below is an IOCTL and must
-     * not hold it. Slot 0 is LootNodeModel, slot 1 RandomLootObjectModel. */
+     * not hold it. Slot 0 is LootNodeModel, slot 1 RandomLootObjectModel.
+     * A cache is only eligible when it was published for this world and is
+     * still inside the five second window the renderer trusts. */
     if (g_cs_ready) EnterCriticalSection(&g_cache_cs);
     for (int slot = 0; slot < 2; ++slot) {
-        int cnt = g_nloot[slot];
+        int cnt;
+        if (g_loot_world[slot] != world || (DWORD)(started - g_loot_stamp[slot]) >= 5000) continue;
+        cnt = g_nloot[slot];
         if (cnt > RR_MAX_LOOT) cnt = RR_MAX_LOOT;
         for (i = 0; i < cnt; ++i) {
             const LOOT_CACHE* e = &g_loot[slot][i];
             list[n].obj = e->obj; list[n].pos_addr = e->pos_addr; list[n].flag_addr = e->flag_addr;
+            list[n].desc = e->desc; list[n].id = e->id;
             list[n].pos = e->pos; list[n].cls = slot; ++n;
         }
     }
-    {
+    if (g_loot_ents_world == world && (DWORD)(started - g_loot_ents_stamp) < 5000) {
         int cnt = g_nloot_ents;
         if (cnt > RR_MAX_LOOT_ENTS) cnt = RR_MAX_LOOT_ENTS;
         for (i = 0; i < cnt; ++i) {
             const LOOT_ENT_CACHE* e = &g_loot_ents[i];
             list[n].obj = e->obj; list[n].pos_addr = e->pos_addr; list[n].flag_addr = 0;
+            list[n].desc = e->desc; list[n].id = e->id;
             list[n].pos = e->pos; list[n].cls = e->kind; ++n;
         }
     }
@@ -3876,7 +4584,9 @@ int rr_loot_auto(int mode, int apply, int max_cm, int* out_ok, int* out_skipped)
         float dx, dy, dz;
         DWORD now = GetTickCount();
         int slot = -1;
+        RR_V3 live;
 
+        if (world != g_world || scene != g_scene_generation) break;
         if (!PL(e->obj) || !PL(e->pos_addr)) { ++skipped; continue; }
         dx = e->pos.x - local_pos.x; dy = e->pos.y - local_pos.y; dz = e->pos.z - local_pos.z;
         if (dx * dx + dy * dy + dz * dz > max2) continue;
@@ -3890,6 +4600,44 @@ int rr_loot_auto(int mode, int apply, int max_cm, int* out_ok, int* out_skipped)
         }
         if (!u_is(e->obj, want)) { ++skipped; continue; }
 
+        /* Re-check the whole chain, not just the class name. A scene change
+         * can recycle an object address, and writing a Vector3 into +0x10 of a
+         * cash node (its _cashAmountData pointer) used to corrupt the node. */
+        if (e->cls == 0 || e->cls == 1) {
+            uint64_t desc = rr_u64(e->obj + (e->cls == 1 ? 0x20 : 0x10));
+            if (!PL(e->desc) || desc != e->desc || rr_i32(e->desc + 0x20) != e->id ||
+                e->pos_addr != e->desc + (e->cls == 1 ? RR_OFF_RANDOM_LOOT_POS : RR_OFF_LOOT_POS) ||
+                !u_is(e->desc, e->cls == 1 ? "RandomLootObjectDescription"
+                                           : "LocationLootNodeDescription")) {
+                ++skipped; continue;
+            }
+        } else if (e->cls == 2) {
+            uint64_t desc = rr_u64(e->obj + RR_OFF_CASH_LOOT_DESC);
+            if (!PL(e->desc) || desc != e->desc ||
+                !u_is(e->desc, "LocationCashLootNodeDescription") ||
+                rr_i32(e->desc + RR_OFF_CASH_LOOT_ENTITY_ID) != e->id ||
+                e->pos_addr != e->desc + RR_OFF_CASH_LOOT_POS) {
+                ++skipped; continue;
+            }
+        } else {
+            /* Dropped/vehicle loot: the position is a PositionModel pointer.
+             * These models carry an integer id at +0x10 and no description
+             * link, so only the position chain is revalidated. */
+            uint64_t position = rr_u64(e->obj + (e->cls == 6 ? RR_OFF_VEHICLE_LOOT_POS
+                                                              : RR_OFF_DROPPED_LOOT_POS));
+            unsigned off = 0;
+            if (!PL(position)) { ++skipped; continue; }
+            if (u_is(position, "PositionModel")) off = RR_OFF_POS_X;
+            else if (u_is(position, "InteractPositionModel")) off = RR_OFF_INTERACT_POS_X;
+            if (!off || e->pos_addr != position + off) { ++skipped; continue; }
+        }
+        /* The cached coordinates must still describe this address. Loot is
+         * static, so anything far from the sample is a different object. */
+        if (!rr_read(e->pos_addr, &live, sizeof live) ||
+            !isfinite(live.x) || !isfinite(live.y) || !isfinite(live.z)) { ++skipped; continue; }
+        dx = live.x - e->pos.x; dy = live.y - e->pos.y; dz = live.z - e->pos.z;
+        if (dx * dx + dy * dy + dz * dz > 2500.0f) { ++skipped; continue; }
+
         for (int r = 0; r < RECENT; ++r) if (recent_obj[r] == e->obj) { slot = r; break; }
         if (slot >= 0) {
             if (now - recent_at[slot] < AUTO_RETRY_MS) { ++skipped; continue; }
@@ -3902,7 +4650,8 @@ int rr_loot_auto(int mode, int apply, int max_cm, int* out_ok, int* out_skipped)
 
         if (!apply) { ++ok; continue; }
         if (mode == 1 && PL(e->flag_addr)) {
-            uint8_t one = 1;
+            uint8_t flag = 1, one = 1;
+            if (!rr_read(e->flag_addr, &flag, 1) || flag != 0) { ++skipped; continue; }
             if (rr_write(e->flag_addr, &one, 1)) ++ok; else ++skipped;
         } else if (rr_write(e->pos_addr, &local_pos, sizeof local_pos)) {
             ++ok;
@@ -3916,11 +4665,789 @@ int rr_loot_auto(int mode, int apply, int max_cm, int* out_ok, int* out_skipped)
     return n;
 }
 
+/* ---- insta loot ----------------------------------------------------------
+ * The loot window reveals its cells one at a time. RevealContainerModel.Slot
+ * names the cell that is animating, and every InventoryCellsRevealSlotUpdater
+ * runs a small state machine: 0 scan, 1 wait for the scan border, 2 shine,
+ * 3 done. Slot only advances from the cell whose _slotIndex equals it, in the
+ * state-3 handler (IncrementSlot + ResetViewContent), so writing 3 into that
+ * one cell's _state each frame makes the game run its own completion path at
+ * frame rate. The animation is skipped but the content is torn down through
+ * ResetViewContent exactly like a finished reveal, which is the state every
+ * cell ends in anyway once the pointer has walked the grid.
+ *
+ * Cells are deliberately not forced all at once: RevealingCount is the number
+ * of live contents (CreateView +1, ResetViewContent -1) and tearing them down
+ * out of order would drive it to zero while Slot is still at the start.
+ *
+ * The slot list lives on InventoryCellsRevealUpdater, which the dialog keeps
+ * private. It is reached through the published updater graph (Game ->
+ * ScreenManager -> battle screen -> dialog updater), so the first container in
+ * a raid is fast-forwarded on the frame it appears. A budgeted heap sweep
+ * remains as a fallback for a build where that chain changes.
+ */
+#define RR_OFF_INV_DIALOG_MODEL  0x178u  /* BattleModel.InventoryDialogModel */
+#define RR_OFF_INV_CURRENT_MODEL 0x18u   /* InventoryDialogModel.CurrentInventoryModel */
+#define RR_OFF_INV_REVEAL_MODEL  0x18u   /* CurrentInventoryModel.RevealContainerModel */
+#define RR_OFF_REVEAL_SLOT       0x18u   /* RevealContainerModel.Slot (i32) */
+#define RR_OFF_REVEAL_COUNT      0x1Cu   /* RevealContainerModel.RevealingCount (i32) */
+#define RR_OFF_REVEAL_UPDATERS   0x20u   /* InventoryCellsRevealUpdater._updaters */
+#define RR_OFF_REVEAL_MODEL_REF  0x28u   /* InventoryCellsRevealUpdater._revealContainerModel */
+#define RR_OFF_SLOT_MODEL        0x20u   /* slot._model */
+#define RR_OFF_SLOT_INDEX        0x58u   /* slot._slotIndex */
+#define RR_OFF_SLOT_CONTENT      0x70u   /* slot._content */
+#define RR_OFF_SLOT_STATE        0x80u   /* slot._state */
+#define RR_OFF_LIST_ITEMS        0x10u   /* List<T>._items */
+#define RR_OFF_LIST_SIZE         0x18u   /* List<T>._size */
+
+/* Object-graph route to the private reveal updater. These are declaration
+ * offsets from the harvested type tables, so they do not depend on the heap
+ * layout: the root Game publishes ScreenManager, ScreenManager publishes the
+ * battle screen updater, and the dialog composite publishes the reveal
+ * updater. A handful of pointer reads replaces the multi-gigabyte sweep. */
+#define RR_OFF_SCREENMGR_UPDATER 0x50u   /* ScreenManager._currentUpdater */
+#define RR_OFF_BATTLE_SCREEN_UPD 0x18u   /* BattleScreenUpdater._updater */
+#define RR_OFF_INV_DLG_UPDATERS  0x20u   /* InventoryDialogUpdater._updaters */
+#define RR_OFF_SCREENS_DISPOSE   0x20u   /* ScreensUpdater._disposeModels */
+#define RR_OFF_DICT_STRIDE       0x20u   /* Dictionary<IScreenModel, (IUpdater, IDisposable)> entry */
+
+#define INSTA_SCAN_CHUNK  0x10000u
+#define INSTA_SCAN_BUDGET 0x400000u      /* 4 MB per frame while discovering */
+#define INSTA_RETRY_MS    1000u
+#define INSTA_GRACE       20             /* frames before a fresh model is swept */
+#define INSTA_GRAPH_NODES 512
+#define INSTA_GRAPH_CANDS 16
+#define INSTA_GRAPH_DEPTH 8
+#define INSTA_GRAPH_IDLE_MS 250u
+
+static uint64_t g_insta_world;           /* world the insta state belongs to */
+static uint64_t g_insta_model;           /* model the tick last saw */
+static uint64_t g_insta_owner;           /* InventoryCellsRevealUpdater */
+static uint64_t g_insta_scan_model;      /* sweep cursor owner */
+static int      g_insta_scan_region;
+static uint64_t g_insta_scan_off;
+static DWORD    g_insta_next_try;
+static int      g_insta_logged;
+static int      g_insta_wrote;
+static int      g_insta_miss;            /* frames without a matching cell */
+static int      g_insta_sweep_done;      /* a full sweep just finished empty */
+static DWORD    g_insta_diag_at;         /* rate limiter for the gate report */
+static int      g_insta_diag_gate = -1;
+static uint64_t g_insta_sweep_log_model;
+static uint64_t g_insta_game_model;      /* model whose Game list was dumped */
+static uint64_t g_insta_cand[INSTA_GRAPH_CANDS]; /* every live reveal updater */
+static int      g_insta_ncand;
+static DWORD    g_insta_graph_at;        /* last object-graph walk */
+static int      g_insta_graph_dumped;    /* the graph was reported once */
+static uint64_t g_insta_dummy_model;     /* idle dummy model already reported */
+
+static void insta_reset(void) {
+    g_insta_world = 0;
+    g_insta_model = 0;
+    g_insta_owner = 0;
+    g_insta_scan_model = 0;
+    g_insta_scan_region = 0;
+    g_insta_scan_off = 0;
+    g_insta_next_try = 0;
+    g_insta_logged = 0;
+    g_insta_wrote = 0;
+    g_insta_miss = 0;
+    g_insta_sweep_done = 0;
+    g_insta_diag_at = 0;
+    g_insta_diag_gate = -1;
+    g_insta_sweep_log_model = 0;
+    g_insta_game_model = 0;
+    g_insta_ncand = 0;
+    g_insta_graph_at = 0;
+    g_insta_graph_dumped = 0;
+    g_insta_dummy_model = 0;
+}
+
+/* A container that does nothing has to leave evidence behind: every early
+ * return reports once a second, and a changed gate reports at once. The file
+ * is discovery.log beside the game, the same one the sweep already writes. */
+static int insta_diag(int gate) {
+    const DWORD now = GetTickCount();
+    if (gate == g_insta_diag_gate && (DWORD)(now - g_insta_diag_at) < 1000) return 0;
+    g_insta_diag_gate = gate;
+    g_insta_diag_at = now;
+    return 1;
+}
+
+/* Class name of `obj`, or "?" when the pointer does not lead to a class. The
+ * caller must use one buffer per dlog call: the result is static. */
+static const char* insta_name(uint64_t obj, char* buf, int cap) {
+    buf[0] = 0;
+    if (PL(obj)) u_class_name(rr_u64(obj), buf, cap);
+    if (!buf[0] && cap > 1) { buf[0] = '?'; buf[1] = 0; }
+    return buf;
+}
+
+/* Parent chain for the gate reports: a nested subclass such as
+ * CurrentInventoryModel+Loot prints as "Loot<CurrentInventoryModel<Object". */
+static const char* insta_chain(uint64_t obj, char* buf, int cap) {
+    int at = 0, depth = 0;
+    uint64_t k = PL(obj) ? rr_u64(obj) : 0;
+    if (cap <= 0) return buf;
+    buf[0] = 0;
+    while (PL(k) && depth < 4 && at < cap - 1) {
+        char nm[96];
+        int i = 0;
+        if (!u_class_name(k, nm, sizeof nm)) break;
+        if (depth && at < cap - 1) buf[at++] = '<';
+        while (nm[i] && at < cap - 1) buf[at++] = nm[i++];
+        buf[at] = 0;
+        k = rr_u64(k + U_CLASS_PARENT);
+        ++depth;
+    }
+    if (!buf[0] && cap > 1) { buf[0] = '?'; buf[1] = 0; }
+    return buf;
+}
+
+/* The parent updater outlives the container and is re-initialised for the
+ * next one, so a candidate is only good when its list actually holds a cell
+ * built for this RevealContainerModel. Without that check a stale updater
+ * with a populated list could be cached forever. */
+static int insta_list_has_model(uint64_t owner, uint64_t model) {
+    uint64_t list = rr_u64(owner + RR_OFF_REVEAL_UPDATERS);
+    uint64_t items;
+    int n, i;
+    if (!PL(list)) return 0;
+    items = rr_u64(list + RR_OFF_LIST_ITEMS);
+    n = rr_i32(list + RR_OFF_LIST_SIZE);
+    if (!PL(items) || n <= 0 || n > 512) return 0;
+    for (i = 0; i < n; ++i) {
+        const uint64_t slot = rr_u64(items + U_ARR_DATA + (uint64_t)i * 8);
+        if (PL(slot) && rr_u64(slot + RR_OFF_SLOT_MODEL) == model) return 1;
+    }
+    return 0;
+}
+
+/* ---- object-graph discovery ---------------------------------------------
+ * The heap sweep below is only the fallback. The dialog keeps the reveal
+ * updater in a private list, but every list on the way to it is reachable
+ * from the root Game object:
+ *
+ *   Game._updaters            List<IUpdater>
+ *     ScreenManager           _currentUpdater (+0x50)
+ *       BattleScreenUpdater   _updater        (+0x18)
+ *         CompositeUpdater    _updaters       (+0x10)
+ *         BattleScreensUpdater _updaters      (+0x28)
+ *           InventoryDialogUpdater _updaters (+0x20)
+ *             InventoryCellsRevealUpdater   (+0x28 -> the model)
+ *
+ * ScreensUpdater._disposeModels is walked too, because some build paths keep
+ * the dialog updater in that map instead of the battle composite. Every list
+ * is validated against its backing array before its entries are queued, so a
+ * misread field cannot turn the walk into a heap scan. */
+
+static void insta_graph_push(uint64_t* st, int* n, int cap, uint64_t v) {
+    int i;
+    if (!PL(v) || (v & 7) || *n >= cap) return;
+    for (i = 0; i < *n; ++i) if (st[i] == v) return;
+    st[(*n)++] = v;
+}
+
+/* Queue the entries of `list` when it looks like a List<T>. Returns the
+ * element count, or 0 when the pointer is not a validated list. */
+static int insta_graph_list(uint64_t list, uint64_t* st, int* n, int cap) {
+    uint64_t items;
+    int size, alen, i;
+    if (!PL(list)) return 0;
+    items = rr_u64(list + RR_OFF_LIST_ITEMS);
+    size = rr_i32(list + RR_OFF_LIST_SIZE);
+    if (!PL(items) || size <= 0 || size > 1024) return 0;
+    alen = rr_i32(items + U_ARR_LEN);
+    if (alen < size || alen > 4096) return 0;
+    for (i = 0; i < size; ++i) {
+        uint64_t v = rr_u64(items + U_ARR_DATA + (uint64_t)i * 8);
+        if (!PL(v) || !PL(rr_u64(v))) continue;
+        insta_graph_push(st, n, cap, v);
+    }
+    return size;
+}
+
+/* ScreensUpdater._disposeModels: Dictionary<IScreenModel,
+ * ValueTuple<IUpdater, IDisposable>>. Entries hold the hash/next pair at
+ * +0x00, the key at +0x08 and the updater at +0x10; the value tuple is two
+ * pointers, so the stride is 0x20. */
+static int insta_graph_screen_dict(uint64_t dict, uint64_t* st, int* n, int cap) {
+    uint64_t entries;
+    int count, i;
+    if (!PL(dict)) return 0;
+    entries = rr_u64(dict + U_DICT_ENTRIES);
+    count = rr_i32(dict + U_DICT_COUNT);
+    if (!PL(entries) || count <= 0 || count > 256) return 0;
+    for (i = 0; i < count; ++i) {
+        uint64_t v = rr_u64(entries + U_ARR_DATA + (uint64_t)i * RR_OFF_DICT_STRIDE + 0x10);
+        if (PL(v) && PL(rr_u64(v))) insta_graph_push(st, n, cap, v);
+    }
+    return count;
+}
+
+static int insta_graph_collect(int log, int* out_nodes, int* out_lists) {
+    uint64_t st[INSTA_GRAPH_NODES];
+    uint64_t found[INSTA_GRAPH_CANDS];
+    uint64_t game = PL(g_entry_inst) ? rr_u64(g_entry_inst + 0x28) : 0;
+    int n = 0, head = 0, level_end, depth, nfound = 0, lists = 0;
+
+    if (out_nodes) *out_nodes = 0;
+    if (out_lists) *out_lists = 0;
+
+    if (PL(game) && class_named(rr_u64(game), "Game"))
+        lists += insta_graph_list(rr_u64(game + 0x20), st, &n, INSTA_GRAPH_NODES) ? 1 : 0;
+
+    level_end = n;
+    for (depth = 0; depth < INSTA_GRAPH_DEPTH && head < n; ++depth) {
+        const int stop = level_end;
+        for (; head < stop; ++head) {
+            const uint64_t obj = st[head];
+            const uint64_t k = rr_u64(obj);
+            char nm[96];
+            if (!PL(k) || !u_class_name(k, nm, sizeof nm)) continue;
+            if (!_stricmp(nm, "InventoryCellsRevealUpdater")) {
+                /* Registered even while its cell list is empty: the model
+                 * field and the list fill in over the following frames, and
+                 * the owner is needed on the very first one. */
+                int dup = 0, j;
+                if (nfound >= INSTA_GRAPH_CANDS) continue;
+                for (j = 0; j < nfound; ++j) if (found[j] == obj) dup = 1;
+                if (!dup) found[nfound++] = obj;
+                continue;
+            }
+            if (!_stricmp(nm, "ScreenManager")) {
+                uint64_t u = rr_u64(obj + RR_OFF_SCREENMGR_UPDATER);
+                if (PL(u)) insta_graph_push(st, &n, INSTA_GRAPH_NODES, u);
+                continue;
+            }
+            if (!_stricmp(nm, "BattleScreenUpdater")) {
+                uint64_t u = rr_u64(obj + RR_OFF_BATTLE_SCREEN_UPD);
+                if (PL(u)) insta_graph_push(st, &n, INSTA_GRAPH_NODES, u);
+                continue;
+            }
+            if (!_stricmp(nm, "ScreensUpdater")) {
+                if (insta_graph_screen_dict(rr_u64(obj + RR_OFF_SCREENS_DISPOSE),
+                                            st, &n, INSTA_GRAPH_NODES)) ++lists;
+                continue;
+            }
+            /* Any other updater: probe the four field slots that hold a
+             * List<IUpdater> in the harvested hierarchy. Validation keeps
+             * this from following non-list fields. */
+            if (strstr(nm, "Updater")) {
+                int got = 0;
+                got += insta_graph_list(rr_u64(obj + 0x10), st, &n, INSTA_GRAPH_NODES) ? 1 : 0;
+                got += insta_graph_list(rr_u64(obj + 0x18), st, &n, INSTA_GRAPH_NODES) ? 1 : 0;
+                got += insta_graph_list(rr_u64(obj + 0x20), st, &n, INSTA_GRAPH_NODES) ? 1 : 0;
+                got += insta_graph_list(rr_u64(obj + 0x28), st, &n, INSTA_GRAPH_NODES) ? 1 : 0;
+                lists += got;
+                if (log && !_stricmp(nm, "InventoryDialogUpdater")) {
+                    uint64_t dl = rr_u64(obj + RR_OFF_INV_DLG_UPDATERS);
+                    uint64_t di = PL(dl) ? rr_u64(dl + RR_OFF_LIST_ITEMS) : 0;
+                    int dn = PL(dl) ? rr_i32(dl + RR_OFF_LIST_SIZE) : 0;
+                    int j;
+                    dlog("insta_loot: graph dialog=0x%llX list=0x%llX n=%d",
+                         (unsigned long long)obj, (unsigned long long)dl, dn);
+                    for (j = 0; j < dn && j < 10; ++j) {
+                        char en[96];
+                        uint64_t e = rr_u64(di + U_ARR_DATA + (uint64_t)j * 8);
+                        dlog("insta_loot: graph dialog[%d]='%s' ref=0x%llX", j,
+                             insta_name(e, en, (int)sizeof en),
+                             (unsigned long long)(PL(e) ? rr_u64(e + RR_OFF_REVEAL_MODEL_REF) : 0));
+                    }
+                }
+            }
+        }
+        level_end = n;
+    }
+
+    /* Keep the previous set when a walk comes up empty: the dialog briefly
+     * clears the updater's cell list while it re-inits it for the next
+     * container, and dropping the cached pointer there would lose the very
+     * object the next frame needs. Stale entries are harmless because every
+     * pick and every write re-validates class, model and cell. */
+    if (nfound) {
+        memcpy(g_insta_cand, found, sizeof(uint64_t) * (size_t)nfound);
+        g_insta_ncand = nfound;
+    }
+    if (out_nodes) *out_nodes = n;
+    if (out_lists) *out_lists = lists;
+    /* A failed walk has to explain where it stopped: the node list shows
+     * which updaters the root chain actually reached. */
+    if (log && !nfound) {
+        int j;
+        dlog("insta_loot: graph no candidate nodes=%d lists=%d", n, lists);
+        for (j = 0; j < n && j < 24; ++j) {
+            char en[96];
+            dlog("insta_loot: graph node[%d]='%s'", j, insta_name(st[j], en, (int)sizeof en));
+        }
+    }
+    return nfound;
+}
+
+/* Best candidate for the model: one whose cell list already references it.
+ * The list is the stronger signal: a cell carrying this exact model pointer
+ * identifies the live updater even if its own field has not caught up. The
+ * model field alone is the transient state right after Init assigns it, so it
+ * is used only when no candidate has matching cells yet. */
+static uint64_t insta_pick_candidate(uint64_t model) {
+    uint64_t by_ref = 0, by_list = 0;
+    int i;
+    if (!PL(model)) return 0;
+    for (i = 0; i < g_insta_ncand; ++i) {
+        uint64_t c = g_insta_cand[i];
+        int ref_ok, list_ok;
+        if (!PL(c) || !class_isa(rr_u64(c), "InventoryCellsRevealUpdater")) continue;
+        ref_ok = (rr_u64(c + RR_OFF_REVEAL_MODEL_REF) == model);
+        list_ok = insta_list_has_model(c, model);
+        if (ref_ok && list_ok) return c;
+        if (list_ok && !PL(by_list)) by_list = c;
+        if (ref_ok && !PL(by_ref)) by_ref = c;
+    }
+    return PL(by_list) ? by_list : by_ref;
+}
+
+/* Rebuild the candidate set and return the one matching `model`. `force`
+ * bypasses the throttle; `throttle` is the minimum gap between walks. */
+static uint64_t insta_graph_scan(uint64_t model, int force, DWORD throttle) {
+    const DWORD now = GetTickCount();
+    uint64_t hit;
+    if (!force && (DWORD)(now - g_insta_graph_at) < throttle)
+        return PL(model) ? insta_pick_candidate(model) : 0;
+    g_insta_graph_at = now;
+    {
+        int nodes = 0, lists = 0, nfound;
+        const int log = PL(model) && !g_insta_graph_dumped;
+        nfound = insta_graph_collect(log, &nodes, &lists);
+        if (log) {
+            g_insta_graph_dumped = 1;
+            dlog("insta_loot: graph model=0x%llX nodes=%d lists=%d candidates=%d",
+                 (unsigned long long)model, nodes, lists, nfound);
+        }
+    }
+    hit = insta_pick_candidate(model);
+    return hit;
+}
+
+/* Resumable sweep for the updater that owns `model`. Returns 0 while the
+ * sweep is still running and on a miss; the caller retries next frame. */
+static uint64_t insta_find_owner(uint64_t model) {
+    static uint8_t buf[INSTA_SCAN_CHUNK];
+    uint64_t budget = INSTA_SCAN_BUDGET;
+    if (!g_nregions) return 0;
+    build_region_order();
+    if (g_insta_scan_model != model) {
+        g_insta_scan_model = model;
+        g_insta_scan_region = 0;
+        g_insta_scan_off = 0;
+    }
+    while (g_insta_scan_region < g_scan_order_n) {
+        const RR_HEAP* r = &g_regions[g_scan_order[g_insta_scan_region]];
+        if (r->size < 0x1000) { ++g_insta_scan_region; g_insta_scan_off = 0; continue; }
+        while (g_insta_scan_off + 8 <= r->size) {
+            size_t n = (size_t)((r->size - g_insta_scan_off) < INSTA_SCAN_CHUNK
+                                ? (r->size - g_insta_scan_off) : INSTA_SCAN_CHUNK);
+            n &= ~(size_t)7;
+            if (!n) break;
+            if (rr_read(r->base + g_insta_scan_off, buf, n)) {
+                size_t i;
+                for (i = 0; i + 8 <= n; i += 8) {
+                    uint64_t v;
+                    memcpy(&v, buf + i, 8);
+                    if (v != model) continue;
+                    if (g_insta_scan_off + i < RR_OFF_REVEAL_MODEL_REF) continue;
+                    {
+                        uint64_t obj = r->base + g_insta_scan_off + i - RR_OFF_REVEAL_MODEL_REF;
+                        uint64_t k = rr_u64(obj);
+                        if (PL(k) && class_isa(k, "InventoryCellsRevealUpdater")) {
+                            /* The list is filled in Init, before the sweep can
+                             * see the object, and it has to contain this very
+                             * model: a stale updater with a populated list is
+                             * otherwise indistinguishable from the live one. */
+                            if (insta_list_has_model(obj, model)) return obj;
+                        }
+                    }
+                }
+            }
+            g_insta_scan_off += n;
+            budget = budget > n ? budget - n : 0;
+            if (!budget) return 0;   /* resume from the cursor next frame */
+        }
+        ++g_insta_scan_region;
+        g_insta_scan_off = 0;
+    }
+    /* A completed sweep restarts from the top so the retry below actually
+     * re-reads the heap: the updater is created lazily, after the model. */
+    g_insta_scan_region = 0;
+    g_insta_scan_off = 0;
+    g_insta_sweep_done = 1;
+    if (!g_insta_logged) {
+        g_insta_logged = 1;
+        dlog("insta_loot: sweep found no owner for model=0x%llX regions=%d",
+             (unsigned long long)model, g_scan_order_n);
+    }
+    return 0;   /* full sweep without an owner */
+}
+
+/* The root Game object keeps every active IUpdater in one list. The reveal
+ * updater is one of them while its dialog is open, so a pointer chase finds it
+ * without touching the heap. Returns 0 when the list is unavailable or does
+ * not hold an updater built for this model. `log` dumps the list once per
+ * model, which is what separates "not registered" from "list moved". */
+static uint64_t insta_owner_from_game(uint64_t model, int log) {
+    uint64_t game, list, items;
+    char nm[96];
+    int n, i, shown = 0;
+
+    if (!PL(g_entry_inst)) {
+        if (log && g_insta_game_model != model) {
+            g_insta_game_model = model;
+            dlog("insta_loot: game list unavailable entry=0x%llX",
+                 (unsigned long long)g_entry_inst);
+        }
+        return 0;
+    }
+    game = rr_u64(g_entry_inst + 0x28);
+    if (!PL(game) || !class_isa(rr_u64(game), "Game")) {
+        if (log && g_insta_game_model != model) {
+            g_insta_game_model = model;
+            dlog("insta_loot: game list gate=game entry=0x%llX game=0x%llX chain='%s'",
+                 (unsigned long long)g_entry_inst, (unsigned long long)game,
+                 insta_chain(game, nm, (int)sizeof nm));
+        }
+        return 0;
+    }
+    list = rr_u64(game + 0x20);
+    items = PL(list) ? rr_u64(list + RR_OFF_LIST_ITEMS) : 0;
+    n = PL(list) ? rr_i32(list + RR_OFF_LIST_SIZE) : 0;
+    if (!PL(items) || n <= 0 || n > 4096) {
+        if (log && g_insta_game_model != model) {
+            g_insta_game_model = model;
+            dlog("insta_loot: game list gate=list game=0x%llX list=0x%llX items=0x%llX n=%d",
+                 (unsigned long long)game, (unsigned long long)list,
+                 (unsigned long long)items, n);
+        }
+        return 0;
+    }
+    if (log && g_insta_game_model != model) {
+        g_insta_game_model = model;
+        dlog("insta_loot: game updaters game=0x%llX list=0x%llX items=0x%llX n=%d",
+             (unsigned long long)game, (unsigned long long)list,
+             (unsigned long long)items, n);
+    }
+    for (i = 0; i < n; ++i) {
+        uint64_t it = rr_u64(items + U_ARR_DATA + (uint64_t)i * 8);
+        if (!PL(it)) continue;
+        if (class_isa(rr_u64(it), "InventoryCellsRevealUpdater") &&
+            rr_u64(it + RR_OFF_REVEAL_MODEL_REF) == model) {
+            if (log) dlog("insta_loot: game list hit i=%d owner=0x%llX model=0x%llX",
+                          i, (unsigned long long)it, (unsigned long long)model);
+            return it;
+        }
+        if (log && g_insta_game_model == model && shown < 12) {
+            dlog("insta_loot: game updater[%d]=0x%llX class='%s'", i,
+                 (unsigned long long)it, insta_name(it, nm, (int)sizeof nm));
+            ++shown;
+        }
+    }
+    return 0;
+}
+
+/* Fast-forward the loot reveal. Returns 1 on the frame a cell is completed.
+ * Called from the render thread, so every read and write is a single aligned
+ * word; the game thread sees either the old state or 3, never a mix. */
+int rr_loot_insta_tick(void) {
+    BR_Config* cfg = br_get();
+    uint64_t bm, dialog, current, model, list, items, slot_obj, owner;
+    unsigned scene = g_scene_generation;
+    char nm[128];
+    int n, i, slot, count, state, fresh;
+
+    if (!cfg || !cfg->insta_loot) { insta_reset(); return 0; }
+    /* The dialog and its updater belong to one scene. A transition publishes a
+     * new world before the worker refreshes the battle pointers; every cached
+     * address from the previous scene must be dropped at that boundary. */
+    if (g_insta_world != g_world) {
+        insta_reset();
+        g_insta_world = g_world;
+    }
+    bm = g_battle_model;
+    if (!PL(g_world) || rr_u64(g_world) != g_k_world ||
+        !PL(g_battle) || !PL(bm) ||
+        rr_u64(g_battle + RR_OFF_BATTLE_WORLD) != g_world ||
+        !u_is(bm, "BattleModel") ||
+        rr_u64(bm + RR_OFF_BATTLE_ENTITIES) != g_battle) {
+        if (insta_diag(1))
+            dlog("insta_loot: gate=no_battle_model bm=0x%llX battle=0x%llX world=0x%llX",
+                 (unsigned long long)bm, (unsigned long long)g_battle,
+                 (unsigned long long)g_world);
+        return 0;
+    }
+    dialog = rr_u64(bm + RR_OFF_INV_DIALOG_MODEL);
+    if (!class_isa(PL(dialog) ? rr_u64(dialog) : 0, "InventoryDialogModel")) {
+        if (insta_diag(2))
+            dlog("insta_loot: gate=dialog bm=0x%llX dialog=0x%llX chain='%s'",
+                 (unsigned long long)bm, (unsigned long long)dialog,
+                 insta_chain(dialog, nm, (int)sizeof nm));
+        return 0;
+    }
+    current = rr_u64(dialog + RR_OFF_INV_CURRENT_MODEL);
+    if (!class_isa(PL(current) ? rr_u64(current) : 0, "CurrentInventoryModel")) {
+        if (insta_diag(3))
+            dlog("insta_loot: gate=current dialog=0x%llX current=0x%llX chain='%s'",
+                 (unsigned long long)dialog, (unsigned long long)current,
+                 insta_chain(current, nm, (int)sizeof nm));
+        return 0;
+    }
+
+    /* Prewarm as soon as the inventory dialog is open, before a container
+     * model is published: the graph walk is a hundred pointer reads, so the
+     * updater is already cached when the first reveal starts instead of being
+     * discovered after the animation has run for seconds. */
+    if (!PL(g_insta_owner) ||
+        !class_isa(rr_u64(g_insta_owner), "InventoryCellsRevealUpdater"))
+        insta_graph_scan(0, 0, INSTA_GRAPH_IDLE_MS);
+
+    model = rr_u64(current + RR_OFF_INV_REVEAL_MODEL);
+    if (!class_isa(PL(model) ? rr_u64(model) : 0, "RevealContainerModel")) {
+        /* The idle inventory dialog publishes a DummyRevealContainerModel.
+         * That is the normal no-container state, not an error: report it once
+         * per instance and keep the once-a-second diagnostic for anything
+         * else that is not a reveal model. */
+        if (PL(model) && u_is(model, "DummyRevealContainerModel")) {
+            if (g_insta_dummy_model != model) {
+                g_insta_dummy_model = model;
+                dlog("insta_loot: idle model=0x%llX class=DummyRevealContainerModel",
+                     (unsigned long long)model);
+            }
+        } else if (insta_diag(4)) {
+            dlog("insta_loot: gate=reveal current=0x%llX model=0x%llX chain='%s'",
+                 (unsigned long long)current, (unsigned long long)model,
+                 insta_chain(model, nm, (int)sizeof nm));
+        }
+        return 0;
+    }
+
+    /* The parent updater usually outlives the container: the dialog re-inits
+     * the same instance with the next RevealContainerModel. Keep the cached
+     * owner and the graph candidates across model changes; only the
+     * per-model counters reset. */
+    fresh = (model != g_insta_model);
+    if (fresh) {
+        g_insta_model = model;
+        g_insta_miss = 0;
+        g_insta_wrote = 0;
+        g_insta_scan_model = 0;
+        g_insta_scan_region = 0;
+        g_insta_scan_off = 0;
+        g_insta_sweep_done = 0;
+        g_insta_next_try = 0;
+        g_insta_logged = 0;
+        g_insta_sweep_log_model = 0;
+        dlog("insta_loot: model=0x%llX slot=%d count=%d owner=0x%llX",
+             (unsigned long long)model, rr_i32(model + RR_OFF_REVEAL_SLOT),
+             rr_i32(model + RR_OFF_REVEAL_COUNT), (unsigned long long)g_insta_owner);
+    }
+    slot = rr_i32(model + RR_OFF_REVEAL_SLOT);
+    count = rr_i32(model + RR_OFF_REVEAL_COUNT);
+
+    /* Slot indexes a grid cell and count is the number of live contents.
+     * Values outside a sane grid mean the model is uninitialised or recycled. */
+    if (slot < 0 || slot > 1024) {
+        if (insta_diag(5))
+            dlog("insta_loot: gate=slot model=0x%llX slot=%d count=%d",
+                 (unsigned long long)model, slot, count);
+        return 0;
+    }
+    /* Nothing is live, so there is no cell to complete. */
+    if (count <= 0 || count > 512) {
+        if (insta_diag(6))
+            dlog("insta_loot: gate=count model=0x%llX slot=%d count=%d",
+                 (unsigned long long)model, slot, count);
+        g_insta_miss = 0;
+        return 0;
+    }
+
+    /* Resolve the updater through the object graph before touching the heap.
+     * A cached owner is reused when its cell list already names this model,
+     * or after the model-change frame when its own reference does. The change
+     * frame itself always rebuilds the graph: a recycled model address must
+     * not let a dead updater's stale reference pass as the live one. Every
+     * write below re-validates the model and the cell, so a cached instance
+     * can never be written through once it stops being the live one. */
+    owner = 0;
+    if (PL(g_insta_owner) &&
+        class_isa(rr_u64(g_insta_owner), "InventoryCellsRevealUpdater") &&
+        (insta_list_has_model(g_insta_owner, model) ||
+         (!fresh && rr_u64(g_insta_owner + RR_OFF_REVEAL_MODEL_REF) == model)))
+        owner = g_insta_owner;
+    if (!PL(owner)) {
+        uint64_t from_graph = insta_graph_scan(model, fresh, 50u);
+        if (PL(from_graph)) owner = from_graph;
+    }
+    if (!PL(owner) && g_insta_game_model != model) {
+        uint64_t from_game = insta_owner_from_game(model, 1);
+        if (PL(from_game) && insta_list_has_model(from_game, model)) owner = from_game;
+    }
+    if (PL(owner)) {
+        if (owner != g_insta_owner) {
+            g_insta_owner = owner;
+            g_insta_wrote = 0;
+            dlog("insta_loot owner(graph)=0x%llX model=0x%llX slot=%d count=%d",
+                 (unsigned long long)owner, (unsigned long long)model, slot, count);
+        }
+    }
+
+    if (PL(owner) &&
+        class_isa(rr_u64(owner), "InventoryCellsRevealUpdater")) {
+        list = rr_u64(owner + RR_OFF_REVEAL_UPDATERS);
+        items = PL(list) ? rr_u64(list + RR_OFF_LIST_ITEMS) : 0;
+        n = PL(list) ? rr_i32(list + RR_OFF_LIST_SIZE) : 0;
+        if (PL(items) && n > 0 && n <= 512) {
+            for (i = 0; i < n; ++i) {
+                slot_obj = rr_u64(items + U_ARR_DATA + (uint64_t)i * 8);
+                if (!PL(slot_obj)) continue;
+                if (rr_u64(slot_obj + RR_OFF_SLOT_MODEL) != model) continue;
+                if (rr_i32(slot_obj + RR_OFF_SLOT_INDEX) != slot) continue;
+                if (!PL(rr_u64(slot_obj + RR_OFF_SLOT_CONTENT))) continue;
+                if (!class_isa(rr_u64(slot_obj), "InventoryCellsRevealSlotUpdater")) continue;
+                /* The scene can change between the top of the tick and this
+                 * write; the owner, the cell and the model must still agree. */
+                if (g_insta_world != g_world || g_insta_model != model ||
+                    scene != g_scene_generation ||
+                    rr_u64(slot_obj + RR_OFF_SLOT_MODEL) != model ||
+                    rr_i32(model + RR_OFF_REVEAL_SLOT) != slot ||
+                    rr_i32(model + RR_OFF_REVEAL_COUNT) != count ||
+                    rr_i32(slot_obj + RR_OFF_SLOT_INDEX) != slot) return 0;
+                g_insta_miss = 0;
+                state = rr_i32(slot_obj + RR_OFF_SLOT_STATE);
+                if (state >= 3) return 0;
+                {
+                    int32_t three = 3;
+                    if (rr_write(slot_obj + RR_OFF_SLOT_STATE, &three, sizeof three)) {
+                        if (!g_insta_wrote) {
+                            g_insta_wrote = 1;
+                            dlog("insta_loot: first cell slot=%d cells=%d state=%d",
+                                 slot, n, state);
+                        }
+                        return 1;
+                    }
+                    if (insta_diag(13))
+                        dlog("insta_loot: gate=write slot=%d cell=0x%llX state=%d",
+                             slot, (unsigned long long)slot_obj, state);
+                }
+                return 0;
+            }
+            /* The cached list is populated but holds nothing for this model
+             * and slot. Dump the first entries: this separates a stale owner
+             * from a slot whose model/slot/content has not initialised yet. */
+            if (insta_diag(7)) {
+                int shown = 0;
+                dlog("insta_loot: gate=no_cell slot=%d count=%d n=%d owner=0x%llX model=0x%llX",
+                     slot, count, n, (unsigned long long)owner,
+                     (unsigned long long)model);
+                for (i = 0; i < n && shown < 6; ++i) {
+                    slot_obj = rr_u64(items + U_ARR_DATA + (uint64_t)i * 8);
+                    if (!PL(slot_obj)) continue;
+                    dlog("insta_loot: cell[%d] obj=0x%llX idx=%d state=%d model_match=%d content=0x%llX class='%s'",
+                         i, (unsigned long long)slot_obj,
+                         rr_i32(slot_obj + RR_OFF_SLOT_INDEX),
+                         rr_i32(slot_obj + RR_OFF_SLOT_STATE),
+                         rr_u64(slot_obj + RR_OFF_SLOT_MODEL) == model ? 1 : 0,
+                         (unsigned long long)rr_u64(slot_obj + RR_OFF_SLOT_CONTENT),
+                         insta_name(slot_obj, nm, (int)sizeof nm));
+                    ++shown;
+                }
+            }
+        } else if (insta_diag(8)) {
+            dlog("insta_loot: gate=list owner=0x%llX list=0x%llX items=0x%llX n=%d",
+                 (unsigned long long)owner, (unsigned long long)list,
+                 (unsigned long long)items, n);
+        }
+    } else if (PL(g_insta_owner) &&
+               !class_isa(rr_u64(g_insta_owner), "InventoryCellsRevealUpdater")) {
+        /* Only a recycled pointer is dropped; a valid updater whose model
+         * reference still names the previous container is kept for reuse. */
+        g_insta_owner = 0;
+    }
+
+    /* The updater is known and its list belongs to this model; the cells are
+     * simply still being built (Init fills them a frame or two after the
+     * model appears). Wait for them instead of starting a heap sweep that
+     * would duplicate discovery the graph has already finished. */
+    if (PL(owner) && class_isa(rr_u64(owner), "InventoryCellsRevealUpdater")) {
+        if (insta_diag(14))
+            dlog("insta_loot: gate=pending slot=%d count=%d owner=0x%llX",
+                 slot, count, (unsigned long long)owner);
+        return 0;
+    }
+
+    /* Nothing matched. A model that is still being built gets a short grace
+     * period; after that the heap is swept for the owner again, one budgeted
+     * slice per frame. A sweep that ends empty waits a second before the next
+     * attempt, so an idle dialog costs nothing. */
+    if (++g_insta_miss < INSTA_GRACE) {
+        if (insta_diag(9))
+            dlog("insta_loot: gate=grace miss=%d slot=%d count=%d owner=0x%llX",
+                 g_insta_miss, slot, count, (unsigned long long)g_insta_owner);
+        return 0;
+    }
+    if (g_insta_sweep_done) {
+        g_insta_sweep_done = 0;
+        g_insta_next_try = GetTickCount() + INSTA_RETRY_MS;
+        if (insta_diag(10))
+            dlog("insta_loot: gate=sweep_retry slot=%d count=%d owner=0x%llX",
+                 slot, count, (unsigned long long)g_insta_owner);
+        return 0;
+    }
+    if (g_insta_next_try && (DWORD)(GetTickCount() - g_insta_next_try) < 0x80000000u) {
+        if (insta_diag(11))
+            dlog("insta_loot: gate=retry_wait slot=%d count=%d owner=0x%llX",
+                 slot, count, (unsigned long long)g_insta_owner);
+        return 0;
+    }
+    if (!g_nregions) {
+        if (insta_diag(12))
+            dlog("insta_loot: gate=no_regions slot=%d count=%d", slot, count);
+        return 0;   /* the scan pass publishes them */
+    }
+    if (g_insta_sweep_log_model != model) {
+        g_insta_sweep_log_model = model;
+        dlog("insta_loot: sweep start model=0x%llX regions=%d owner=0x%llX",
+             (unsigned long long)model, g_scan_order_n,
+             (unsigned long long)g_insta_owner);
+    }
+    {
+        uint64_t found = insta_find_owner(model);
+        if (PL(found)) {
+            int same = (found == g_insta_owner);
+            g_insta_owner = found;
+            g_insta_miss = 0;
+            g_insta_wrote = 0;
+            /* The next sweep must start at the top again: this one stopped
+             * wherever the owner happened to sit in the heap. */
+            g_insta_scan_region = 0;
+            g_insta_scan_off = 0;
+            if (same) {
+                /* The cached owner is the only match: keep walking its list
+                 * every frame, but do not sweep the heap again for a while. */
+                g_insta_next_try = GetTickCount() + INSTA_RETRY_MS;
+            } else {
+                g_insta_next_try = 0;
+                dlog("insta_loot owner=0x%llX model=0x%llX slot=%d count=%d",
+                     (unsigned long long)g_insta_owner, (unsigned long long)model,
+                     slot, count);
+            }
+        }
+    }
+    return 0;
+}
+
 /* Clear addresses and caches tied to the previous process before discovery
  * in a new attachment. Heap addresses from the old process are not reusable
  * even if its replacement has the same executable name.
  */
 void game_reattach_reset(void) {
+    ++g_scene_generation;
     if (g_cs_ready) EnterCriticalSection(&g_cache_cs);
     g_ncache = 0;
     g_nvehicles = 0;
@@ -3944,6 +5471,7 @@ void game_reattach_reset(void) {
     g_k_battle = 0;
     g_battle = 0;
     g_battle_model = 0;
+    insta_reset();
     g_views_updater = 0;
     g_aim_updater = 0;
     g_saved_pid = 0;
@@ -4203,8 +5731,11 @@ static void cache_vehicle_owner_names(VEH_CACHE* vehicles, int count) {
         for (int j = 0; j < count; ++j)
             needed |= vehicles[j].owner_known && vehicles[j].owner_public_id == public_id && !vehicles[j].owner_name[0];
         if (!needed) continue;
-        uint64_t nickname = rr_u64(data + RR_OFF_SLOT_NICKNAME);
-        if (!PL(nickname) || !u_string(rr_u64(nickname + RR_OFF_REF_VALUE), name, sizeof(name)) || !name[0]) continue;
+        /* Nickname moved from BattleCharacterSlotData to a String field on
+         * BattleCharacterSlotModel in the 2026-12-01 build; the slot data now
+         * starts at EntityId and no longer carries it. */
+        uint64_t nickname = rr_u64(slot + RR_OFF_SLOT_NICKNAME);
+        if (!u_string(nickname, name, sizeof(name)) || !name[0]) continue;
         if (world != g_world || battle != g_battle || rr_u64(battle + RR_OFF_BATTLE_WORLD) != world) break;
         for (int j = 0; j < count; ++j)
             if (vehicles[j].owner_known && vehicles[j].owner_public_id == public_id && !vehicles[j].owner_name[0])
@@ -4318,12 +5849,182 @@ static void cache_vehicles(void) {
     if (g_cs_ready) LeaveCriticalSection(&g_cache_cs);
 }
 
+/* ---- Cinemachine output camera ------------------------------------------
+ * The rendered picture is produced by the camera that CinemachineBrain pushes
+ * during LateUpdate, not by the BattleCameraModel copy that gameplay systems
+ * read in Update. Both usually agree, but the model is one update behind the
+ * render camera and does not carry the lens (FOV, shift, dutch). Sampling the
+ * brain at Present time gives the exact pose and lens of the frame being
+ * presented, which is what the overlay has to project against. */
+typedef struct {
+    int valid;                   /* lens (fov) is usable                   */
+    int pose_ok;                 /* pos/rot/basis are usable               */
+    float fov;
+    float shift_x, shift_y;
+    float dutch;
+    int gate_fit;
+    int sensor_w, sensor_h;
+    float corr_pos;              /* |PositionCorrection|, metres              */
+    float corr_deg;              /* orientation correction angle, degrees     */
+    RR_V3 raw_pos;
+    RR_V3 pos, fwd, right, up;
+    RR_Q4 rot;
+} BRAIN_CAMERA;
+
+static RR_Q4 rr_q_mul(RR_Q4 a, RR_Q4 b) {
+    return (RR_Q4){
+        a.w*b.x + a.x*b.w + a.y*b.z - a.z*b.y,
+        a.w*b.y - a.x*b.z + a.y*b.w + a.z*b.x,
+        a.w*b.z + a.x*b.y - a.y*b.x + a.z*b.w,
+        a.w*b.w - a.x*b.x - a.y*b.y - a.z*b.z
+    };
+}
+
+static RR_Q4 rr_q_z(float deg) {
+    const float half = deg * 3.14159265f / 360.0f;
+    return (RR_Q4){0.0f, 0.0f, sinf(half), cosf(half)};
+}
+
+static void rr_q_basis(RR_Q4 q, RR_V3* right, RR_V3* up, RR_V3* fwd) {
+    const float x = q.x, y = q.y, z = q.z, w = q.w;
+    if (right) *right = (RR_V3){1.0f - 2.0f*(y*y + z*z), 2.0f*(x*y + w*z), 2.0f*(x*z - w*y)};
+    if (up)    *up    = (RR_V3){2.0f*(x*y - w*z), 1.0f - 2.0f*(x*x + z*z), 2.0f*(y*z + w*x)};
+    if (fwd)   *fwd   = (RR_V3){2.0f*(x*z + w*y), 2.0f*(y*z - w*x), 1.0f - 2.0f*(x*x + y*y)};
+}
+
+/* Read CinemachineBrain.CurrentCameraState. Layout is verified against the
+ * 2026-12-01 metadata: managed state starts at brain+0xB0, FinalPosition is
+ * RawPosition+PositionCorrection and FinalOrientation is
+ * (RawOrientation*OrientationCorrection) with the lens dutch applied.
+ *
+ * The lens is the part the overlay cannot get anywhere else: BattleCameraModel
+ * has no FOV field and the game changes the rendered FOV (hip fire, aiming,
+ * vehicle speed) between 55 and 76 degrees. A zero sensor size or a stale
+ * gate-fit is normal for a non-physical lens, so those fields are clamped
+ * instead of rejecting the whole state; the pose is optional and only used
+ * when the camera model is unavailable. */
+static int read_brain_camera(BRAIN_CAMERA* out, int* err) {
+    if (err) *err = 0;
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    const uint64_t aim = g_aim_updater;
+    if (!PL(aim)) { if (err) *err = 1; return 0; }
+    if (!PL(g_battle) || rr_u64(aim + RR_OFF_AIM_BATTLE) != g_battle ||
+        !class_named(rr_u64(aim), "BattleAimTargetUpdater")) {
+        if (err) *err = 2;
+        return 0;
+    }
+    const uint64_t brain = rr_u64(aim + RR_OFF_AIM_BRAIN);
+    if (!PL(brain) || !class_named(rr_u64(brain), "CinemachineBrain")) {
+        if (err) *err = 3;
+        return 0;
+    }
+
+    uint8_t st[RR_BRAIN_STATE_SIZE];
+    if (!rr_read(brain + RR_BRAIN_STATE, st, sizeof(st))) {
+        if (err) *err = 4;
+        return 0;
+    }
+
+    float fov;
+    memcpy(&fov, st + RR_CAM_STATE_LENS_FOV, sizeof(fov));
+    if (!isfinite(fov) || fov <= 10.0f || fov >= 170.0f) {
+        if (err) *err = 5;
+        return 0;
+    }
+    out->valid = 1;
+    out->fov = fov;
+
+    /* Lens detail, diagnostic only. Clamp anything that cannot be a real
+     * value; none of it is required for the projection. */
+    float dutch, shift[2], sensor[2];
+    int gate;
+    memcpy(&dutch, st + RR_CAM_STATE_DUTCH, sizeof(dutch));
+    memcpy(shift, st + RR_CAM_STATE_LENS_SHIFT, sizeof(shift));
+    memcpy(&gate, st + RR_CAM_STATE_LENS_GATE, sizeof(gate));
+    memcpy(sensor, st + RR_CAM_STATE_LENS_SENSOR, sizeof(sensor));
+    if (!isfinite(dutch) || fabsf(dutch) > 180.0f) dutch = 0.0f;
+    if (!isfinite(shift[0]) || fabsf(shift[0]) > 0.75f) shift[0] = 0.0f;
+    if (!isfinite(shift[1]) || fabsf(shift[1]) > 0.75f) shift[1] = 0.0f;
+    if (gate < 0 || gate > 4) gate = 0;
+    if (!isfinite(sensor[0]) || sensor[0] <= 0.0f || sensor[0] > 1000.0f) sensor[0] = 0.0f;
+    if (!isfinite(sensor[1]) || sensor[1] <= 0.0f || sensor[1] > 1000.0f) sensor[1] = 0.0f;
+    out->dutch = dutch;
+    out->shift_x = shift[0];
+    out->shift_y = shift[1];
+    out->gate_fit = gate;
+    out->sensor_w = (int)(sensor[0] + 0.5f);
+    out->sensor_h = (int)(sensor[1] + 0.5f);
+
+    /* Pose: optional. A bad layout leaves the lens usable for the model-pose
+     * projection instead of throwing away the FOV with it. */
+    float pos[3], rot[4], corr[3], rcorr[4];
+    memcpy(pos, st + RR_CAM_STATE_POS, sizeof(pos));
+    memcpy(rot, st + RR_CAM_STATE_ROT, sizeof(rot));
+    memcpy(corr, st + RR_CAM_STATE_CORRECTION, sizeof(corr));
+    memcpy(rcorr, st + RR_CAM_STATE_ROT_CORRECTION, sizeof(rcorr));
+
+    const float rq = rot[0]*rot[0] + rot[1]*rot[1] + rot[2]*rot[2] + rot[3]*rot[3];
+    const float cq = rcorr[0]*rcorr[0] + rcorr[1]*rcorr[1] + rcorr[2]*rcorr[2] + rcorr[3]*rcorr[3];
+    if (!isfinite(rq) || rq < 0.25f || rq > 2.25f) return 1;
+    if (!isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2]) ||
+        fabsf(pos[0]) > 500000.0f || fabsf(pos[1]) > 500000.0f ||
+        fabsf(pos[2]) > 500000.0f) return 1;
+    if (!isfinite(corr[0]) || !isfinite(corr[1]) || !isfinite(corr[2])) {
+        corr[0] = corr[1] = corr[2] = 0.0f;
+    }
+
+    RR_Q4 q = rr_q_mul((RR_Q4){rot[0], rot[1], rot[2], rot[3]},
+                       (cq >= 0.25f && cq <= 2.25f)
+                           ? (RR_Q4){rcorr[0], rcorr[1], rcorr[2], rcorr[3]}
+                           : (RR_Q4){0.0f, 0.0f, 0.0f, 1.0f});
+    if (fabsf(dutch) > 1e-4f) q = rr_q_mul(q, rr_q_z(dutch));
+    const float n = sqrtf(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w);
+    if (!isfinite(n) || n < 0.5f || n > 1.5f) return 1;
+    q = (RR_Q4){q.x/n, q.y/n, q.z/n, q.w/n};
+
+    out->raw_pos = (RR_V3){pos[0], pos[1], pos[2]};
+    out->pos = (RR_V3){pos[0] + corr[0], pos[1] + corr[1], pos[2] + corr[2]};
+    out->rot = q;
+    rr_q_basis(q, &out->right, &out->up, &out->fwd);
+    out->corr_pos = sqrtf(corr[0]*corr[0] + corr[1]*corr[1] + corr[2]*corr[2]);
+    const float cw = fabsf(rcorr[3]) > 1.0f ? 1.0f : fabsf(rcorr[3]);
+    out->corr_deg = 2.0f * acosf(cw) * 180.0f / 3.14159265f;
+    out->pose_ok = 1;
+    return 1;
+}
+
+/* Last lens the brain reported. If the state read fails for a frame, keep the
+ * last real lens instead of snapping every marker to the configured fallback. */
+static float g_cam_fov_last = 60.0f;
+
 /* Refresh only the displayed pose just before painting; keep the snapshot's
  * validated lens and leave the aim worker on its coherent snapshot. */
 int game_refresh_render_camera(RR_CAMERA* cam) {
     uint64_t model = g_cam_obj, world = g_world;
     uint8_t buf[0x50];
-    if (!cam || !cam->valid || cam->model_source != model || !PL(model) || !PL(world) ||
+    if (!cam || !cam->valid) return 0;
+
+    /* The brain pose is the fallback for when the camera model is unavailable.
+     * The model pose is the projection camera; the brain supplies the lens
+     * (the model has no FOV field). */
+    if (cam->pose_source == 1) {
+        BRAIN_CAMERA b; int err = 0;
+        if (!read_brain_camera(&b, &err) || !b.pose_ok) return 0;
+        cam->pos = b.pos; cam->rot = b.rot;
+        cam->fwd = b.fwd; cam->right = b.right; cam->up = b.up;
+        cam->fov = b.fov;
+        cam->lens_shift_x = b.shift_x; cam->lens_shift_y = b.shift_y;
+        cam->dutch = b.dutch; cam->gate_fit = b.gate_fit;
+        cam->sensor_w = b.sensor_w; cam->sensor_h = b.sensor_h;
+        cam->brain_err = err;
+        cam->model_fov = g_fov;
+        cam->fov_source = 1;
+        g_cam_fov_last = b.fov;
+        return 1;
+    }
+
+    if (cam->model_source != model || !PL(model) || !PL(world) ||
         !rr_read(model + RR_OFF_CAM_POS, buf, sizeof(buf))) return 0;
     RR_CAMERA next = *cam;
     memcpy(&next.pos, buf, sizeof(RR_V3));
@@ -4342,8 +6043,43 @@ int game_refresh_render_camera(RR_CAMERA* cam) {
         !isfinite(fl) || !isfinite(rl) || !isfinite(ul) ||
         fl < .81f || fl > 1.21f || rl < .81f || rl > 1.21f || ul < .81f || ul > 1.21f ||
         fabsf(fr) > .05f || fabsf(fu) > .05f || fabsf(ru) > .05f ||
-        dx*dx + dy*dy + dz*dz > 100.0f ||
         model != g_cam_obj || world != g_world) return 0;
+    /* A fast vehicle can move the camera well past the old 10 m cap between
+     * two paints. Reject only a jump that also breaks the camera/player link;
+     * keeping the stale pose is what made distant markers float while
+     * driving. */
+    if (dx*dx + dy*dy + dz*dz > 2500.0f && camera_near_local(model) != 1) return 0;
+    next.pose_source = 0;
+    /* The camera model carries no lens metadata; clear the brain-only lens so
+     * a snapshot that drops back to the model cannot keep a stale shift. */
+    next.lens_shift_x = next.lens_shift_y = 0.0f;
+    next.dutch = 0.0f;
+    next.gate_fit = 0; next.sensor_w = next.sensor_h = 0;
+
+    /* The rendered FOV changes with aiming and vehicle speed; sample it on the
+     * frame that is painted instead of freezing the snapshot value. Only a
+     * brain that still describes this rig is trusted, so a dormant menu brain
+     * cannot drag the lens away. */
+    BRAIN_CAMERA b;
+    int err = 0;
+    if (read_brain_camera(&b, &err)) {
+        int same = 1;
+        if (b.pose_ok) {
+            float bx = b.pos.x - next.pos.x, by = b.pos.y - next.pos.y, bz = b.pos.z - next.pos.z;
+            same = bx*bx + by*by + bz*bz <= 900.0f;
+        }
+        if (same) {
+            next.fov = b.fov;
+            next.lens_shift_x = b.shift_x;
+            next.lens_shift_y = b.shift_y;
+            next.gate_fit = b.gate_fit;
+            next.sensor_w = b.sensor_w; next.sensor_h = b.sensor_h;
+            next.fov_source = 1;
+            g_cam_fov_last = b.fov;
+        }
+    }
+    next.brain_err = err;
+    next.model_fov = g_fov;
     *cam = next;
     return 1;
 }
@@ -4362,7 +6098,7 @@ int game_refresh_render_camera(RR_CAMERA* cam) {
  * shot. install_camera_push() verifies the exact GameAssembly image first, and
  * every caller falls back to the mouse path when the hook is unavailable.
  */
-#include "rr_cam_offsets.h"
+#include "rr_shot_offsets.h"
 
 typedef void (*RR_PUSH_CAMERA)(uint64_t, void*, void*);
 typedef void (*RR_SET_ROTATION)(uint64_t, float, float, float, void*);
@@ -4556,12 +6292,20 @@ static volatile LONG g_camera_hook_state;   /* 0 untried, 1 installed, -1 failed
 static DWORD g_camera_hook_failed_at;
 static volatile DWORD g_camera_applied_at;  /* last push that carried our rotation */
 
+/* Patching GameAssembly .text is opt-in. The exact-image check makes the
+ * relocations reliable, but a modified code section is also the loudest trace
+ * an internal image can leave, and neither ESP nor the mouse aim path needs
+ * one. Off until the config asks for it. */
+static int g_code_patches_allowed;
+void game_allow_code_patches(int on) { g_code_patches_allowed = on ? 1 : 0; }
+
 int game_cam_hook_state(void) {
     const LONG state = InterlockedCompareExchange(&g_camera_hook_state, 0, 0);
     return state > 0 && g_camera_applied_at ? 2 : (int)state;
 }
 
 static int install_camera_push(void) {
+    if (!g_code_patches_allowed) return 0;
     const LONG current = InterlockedCompareExchange(&g_camera_hook_state, 0, 0);
     if (current > 0) return 1;
     if (current < 0 && GetTickCount() - g_camera_hook_failed_at < 5000) return 0;
@@ -4692,6 +6436,288 @@ void game_cam_clear(void) {
     g_camera_target_at = 0;
     g_camera_max_dps = 0;
     ReleaseSRWLockExclusive(&g_camera_state_lock);
+}
+
+/* ---- silent-aim shot hook ------------------------------------------------
+ * One call inside PlayerShotsUpdater.Update feeds the direction field of the
+ * outgoing shot packet. Only its 32-bit displacement is replaced, so the
+ * opcode and the next instruction stay intact and the write is a single
+ * aligned InterlockedCompareExchange. A shot already executing the call sees
+ * either the original getter or the relay; there is no torn instruction.
+ */
+typedef void* (__fastcall *RR_SHOT_GET_DIRECTION)(void* out, void* self);
+typedef void* (__fastcall *RR_SHOT_GET_POSITION)(void* out, void* self);
+
+static volatile LONG g_silent_hook_state;   /* 0 untried, 1 installed, -1 failed */
+static DWORD g_silent_hook_failed_at;
+static volatile DWORD g_silent_applied_at;
+/* Relay pages, remembered so a retry after a partial failure does not mistake
+ * an already-patched call for an image mismatch. */
+static uintptr_t g_silent_relay_shot, g_silent_relay_snapshot, g_silent_relay_force;
+
+int game_silent_hook_state(void) {
+    const LONG state = InterlockedCompareExchange(&g_silent_hook_state, 0, 0);
+    return state > 0 && g_silent_applied_at ? 2 : (int)state;
+}
+
+/* Free page within the rel32 reach of the call site, holding an absolute
+ * jump to the callback. The payload never unloads, so a relay is permanent. */
+static unsigned char* silent_relay(uint64_t site, uintptr_t callback) {
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    const uint64_t step = info.dwAllocationGranularity;
+    const uint64_t aligned = site - site % step;
+    unsigned char* relay = NULL;
+    for (uint64_t distance = step; distance < 0x40000000 && !relay; distance += step) {
+        const uint64_t hint = aligned + distance;
+        MEMORY_BASIC_INFORMATION region;
+        if (VirtualQuery((void*)(uintptr_t)hint, &region, sizeof region) &&
+            region.State == MEM_FREE)
+            relay = VirtualAlloc((void*)(uintptr_t)hint, 4096,
+                                 MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    }
+    if (!relay) return NULL;
+
+    unsigned char jump[14] = { 0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    memcpy(jump + 6, &callback, sizeof callback);
+    memcpy(relay, jump, sizeof jump);
+    DWORD old;
+    if (!VirtualProtect(relay, 4096, PAGE_EXECUTE_READ, &old) ||
+        !FlushInstructionCache(GetCurrentProcess(), relay, sizeof jump)) {
+        VirtualFree(relay, 0, MEM_RELEASE);
+        return NULL;
+    }
+    return relay;
+}
+
+/* Replace one direct call's target. The displacement is 4-byte aligned at
+ * site+1 on this build (0xC5A590), so the exchange is atomic; a site that
+ * does not satisfy that is rejected rather than patched non-atomically. */
+static int silent_patch_call(uint64_t site, uint64_t expected_target,
+                             uintptr_t callback, uintptr_t* relay_out) {
+    if ((site & 3u) != 3u) return 0;   /* site+1 must be 4-byte aligned */
+    unsigned char bytes[5];
+    if (!rr_read(site, bytes, sizeof bytes) || bytes[0] != 0xE8) return 0;
+    int32_t rel;
+    memcpy(&rel, bytes + 1, sizeof rel);
+    if ((uint64_t)((int64_t)(site + 5) + rel) != expected_target) return 0;
+
+    unsigned char* relay = silent_relay(site, callback);
+    if (!relay) return 0;
+    const int64_t delta = (int64_t)(uintptr_t)relay - (int64_t)(site + 5);
+    if (delta < -0x80000000LL || delta > 0x7FFFFFFFLL) {
+        VirtualFree(relay, 0, MEM_RELEASE);
+        return 0;
+    }
+    const int32_t displacement = (int32_t)delta;
+    LONG replacement;
+    memcpy(&replacement, &displacement, sizeof replacement);
+
+    DWORD old, unused;
+    if (!VirtualProtect((void*)(uintptr_t)(site + 1), sizeof replacement,
+                        PAGE_EXECUTE_READWRITE, &old)) {
+        VirtualFree(relay, 0, MEM_RELEASE);
+        return 0;
+    }
+    const LONG previous = InterlockedCompareExchange(
+        (volatile LONG*)(uintptr_t)(site + 1), replacement, (LONG)rel);
+    VirtualProtect((void*)(uintptr_t)(site + 1), sizeof replacement, old, &unused);
+    FlushInstructionCache(GetCurrentProcess(), (const void*)(uintptr_t)site, 5);
+
+    if (previous == (LONG)rel || previous == replacement) {
+        /* Either our write landed or the site already carried this exact
+         * displacement; both leave the call pointing at the relay. */
+        if (relay_out) *relay_out = (uintptr_t)relay;
+        return 1;
+    }
+    /* Someone else changed the call between the check and the exchange. Our
+     * write did not land; drop the relay and leave their target alone. */
+    VirtualFree(relay, 0, MEM_RELEASE);
+    return 0;
+}
+
+/* Replace a 5-byte call whose displacement is not 4-byte aligned. Every other
+ * thread in the process is suspended while the five bytes are copied, so no
+ * thread can fetch a half-written instruction. Thread ids are collected before
+ * the first suspension: the snapshot API may allocate, and a suspended thread
+ * could be holding the process heap lock. */
+static int silent_patch_call_suspended(uint64_t site, uint64_t expected_target,
+                                       uintptr_t callback, uintptr_t* relay_out) {
+    unsigned char bytes[5];
+    if (!rr_read(site, bytes, sizeof bytes) || bytes[0] != 0xE8) return 0;
+    int32_t rel;
+    memcpy(&rel, bytes + 1, sizeof rel);
+    if ((uint64_t)((int64_t)(site + 5) + rel) != expected_target) return 0;
+
+    unsigned char* relay = silent_relay(site, callback);
+    if (!relay) return 0;
+    const int64_t delta = (int64_t)(uintptr_t)relay - (int64_t)(site + 5);
+    if (delta < -0x80000000LL || delta > 0x7FFFFFFFLL) {
+        VirtualFree(relay, 0, MEM_RELEASE);
+        return 0;
+    }
+    unsigned char patch[5] = { 0xE8, 0, 0, 0, 0 };
+    const int32_t displacement = (int32_t)delta;
+    memcpy(patch + 1, &displacement, sizeof displacement);
+
+    DWORD tids[1024];
+    int count = 0, overflow = 0;
+    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        VirtualFree(relay, 0, MEM_RELEASE);
+        return 0;
+    }
+    {
+        const DWORD pid = GetCurrentProcessId(), self = GetCurrentThreadId();
+        THREADENTRY32 te;
+        te.dwSize = sizeof te;
+        if (Thread32First(snap, &te)) {
+            do {
+                if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
+                if (count >= (int)(sizeof tids / sizeof tids[0])) { overflow = 1; break; }
+                tids[count++] = te.th32ThreadID;
+            } while (Thread32Next(snap, &te));
+        }
+    }
+    CloseHandle(snap);
+    if (overflow) {
+        VirtualFree(relay, 0, MEM_RELEASE);
+        return 0;
+    }
+
+    HANDLE threads[1024];
+    int suspended = 0;
+    for (int i = 0; i < count; ++i) {
+        HANDLE h = OpenThread(THREAD_SUSPEND_RESUME, FALSE, tids[i]);
+        if (!h) continue;
+        if (SuspendThread(h) == (DWORD)-1) { CloseHandle(h); continue; }
+        threads[suspended++] = h;
+    }
+
+    int ok = 0;
+    DWORD old, unused;
+    if (VirtualProtect((void*)(uintptr_t)site, sizeof patch,
+                       PAGE_EXECUTE_READWRITE, &old)) {
+        memcpy((void*)(uintptr_t)site, patch, sizeof patch);
+        FlushInstructionCache(GetCurrentProcess(), (const void*)(uintptr_t)site,
+                              sizeof patch);
+        VirtualProtect((void*)(uintptr_t)site, sizeof patch, old, &unused);
+        ok = 1;
+    }
+    while (suspended > 0) {
+        HANDLE h = threads[--suspended];
+        ResumeThread(h);
+        CloseHandle(h);
+    }
+    if (!ok) {
+        VirtualFree(relay, 0, MEM_RELEASE);
+        return 0;
+    }
+    if (relay_out) *relay_out = (uintptr_t)relay;
+    return 1;
+}
+
+/* Called by the game in place of ShotArgsModel.get_Direction. The original
+ * copies its Vector3 into the caller's sret buffer and returns that pointer,
+ * so writing the buffer and returning it keeps the ABI exact even if a build
+ * returns a different pointer. */
+static void* __fastcall silent_shot_direction(void* out, void* self) {
+    RR_SHOT_GET_DIRECTION original =
+        (RR_SHOT_GET_DIRECTION)(uintptr_t)(g_module + RR_RVA_SHOT_GET_DIRECTION);
+    RR_SHOT_GET_POSITION position =
+        (RR_SHOT_GET_POSITION)(uintptr_t)(g_module + RR_RVA_SHOT_GET_POSITION);
+    if (!out || !self) return out;
+
+    original(out, self);
+
+    float origin[3] = {0.0f, 0.0f, 0.0f};
+    float dir[3];
+    void* got = position(origin, self);
+    if (!got) return out;
+    memcpy(origin, got, sizeof origin);
+    if (rr_silent_direction(origin, dir)) {
+        memcpy(out, dir, sizeof dir);
+        g_silent_applied_at = GetTickCount();
+    }
+    return out;
+}
+
+/* The server does not read the local predicted shot: it reads the input record
+ * that TryGetInputData returns. Two updaters call it, one for the regular
+ * snapshot and one for the force-send path. The relay calls the original and
+ * rewrites only a record that carries a shot (IsShotInput), so movement and
+ * look ticks are untouched. */
+typedef unsigned char (__fastcall *RR_INPUT_TRY_GET)(void* self, int64_t ts, void* out);
+
+static unsigned char __fastcall silent_input_snapshot(void* self, int64_t ts, void* out) {
+    RR_INPUT_TRY_GET original =
+        (RR_INPUT_TRY_GET)(uintptr_t)(g_module + RR_RVA_INPUT_TRY_GET);
+    const unsigned char has = original(self, ts, out);
+    if (has && out && rr_silent_patch_snapshot(out))
+        g_silent_applied_at = GetTickCount();
+    return has;
+}
+
+/* True when the 5-byte call already points at one of our relays. Install is
+ * retried after a partial failure, so a site that succeeded must not be
+ * mistaken for an image mismatch on the next attempt. */
+static int silent_call_targets(uint64_t site, uintptr_t callback) {
+    unsigned char bytes[5];
+    if (!rr_read(site, bytes, sizeof bytes) || bytes[0] != 0xE8) return 0;
+    int32_t rel;
+    memcpy(&rel, bytes + 1, sizeof rel);
+    return (uint64_t)((int64_t)(site + 5) + rel) == (uint64_t)callback;
+}
+
+int game_silent_hook_install(void) {
+    if (!g_code_patches_allowed) return 0;
+    const LONG current = InterlockedCompareExchange(&g_silent_hook_state, 0, 0);
+    if (current > 0) return 1;
+    if (current < 0 && GetTickCount() - g_silent_hook_failed_at < 5000) return 0;
+
+    uint64_t module;
+    if (!unity_scene_build(&module)) {
+        g_silent_hook_failed_at = GetTickCount();
+        InterlockedExchange(&g_silent_hook_state, -1);
+        dlog("silent: GameAssembly image does not match the shot-hook build");
+        return 0;
+    }
+    if (!(g_silent_relay_shot &&
+          silent_call_targets(module + RR_RVA_SHOT_DIR_CALL, g_silent_relay_shot)) &&
+        !silent_patch_call(module + RR_RVA_SHOT_DIR_CALL,
+                           module + RR_RVA_SHOT_GET_DIRECTION,
+                           (uintptr_t)silent_shot_direction,
+                           &g_silent_relay_shot)) {
+        g_silent_hook_failed_at = GetTickCount();
+        InterlockedExchange(&g_silent_hook_state, -1);
+        dlog("silent: shot call did not match; silent aim stays off");
+        return 0;
+    }
+    /* The local prediction now points at the target. The same pair is written
+     * into the two authoritative input records; without these the server still
+     * resolves damage from the real view. */
+    if ((!(g_silent_relay_snapshot &&
+           silent_call_targets(module + RR_RVA_INPUT_CALL_SNAPSHOT,
+                               g_silent_relay_snapshot)) &&
+         !silent_patch_call_suspended(module + RR_RVA_INPUT_CALL_SNAPSHOT,
+                                      module + RR_RVA_INPUT_TRY_GET,
+                                      (uintptr_t)silent_input_snapshot,
+                                      &g_silent_relay_snapshot)) ||
+        (!(g_silent_relay_force &&
+           silent_call_targets(module + RR_RVA_INPUT_CALL_FORCE,
+                               g_silent_relay_force)) &&
+         !silent_patch_call_suspended(module + RR_RVA_INPUT_CALL_FORCE,
+                                      module + RR_RVA_INPUT_TRY_GET,
+                                      (uintptr_t)silent_input_snapshot,
+                                      &g_silent_relay_force))) {
+        g_silent_hook_failed_at = GetTickCount();
+        InterlockedExchange(&g_silent_hook_state, -1);
+        dlog("silent: input snapshot call did not match; server shots stay untouched");
+        return 0;
+    }
+    InterlockedExchange(&g_silent_hook_state, 1);
+    dlog("silent: shot direction and input snapshot hooks installed");
+    return 1;
 }
 
 /* Init. */
@@ -6145,6 +8171,9 @@ static int read_camera_from_local(RR_CAMERA* cam) {
         cam->fwd.x = look[0]; cam->fwd.y = look[1]; cam->fwd.z = look[2];
         cam->rot.w = 1.0f;
         cam->fov = g_fov;
+        cam->model_fov = g_fov;
+        cam->fov_source = 0;
+        cam->pose_source = 0;
         cam->valid = 1;
         return 1;
     }
@@ -6156,36 +8185,98 @@ static int read_camera(RR_CAMERA* cam) {
     /* The real camera is third-person and sits on the player: use it whenever it
      * is near them. The local-eye fallback is first-person, which offsets every
      * marker, so it is only used when no plausible camera exists. */
+    RR_CAMERA model;
+    int model_ok = 0;
+    memset(&model, 0, sizeof(model));
     if (camera_near_local(g_cam_obj) == 1) {
         uint8_t buf[0x50];
         if (rr_read(g_cam_obj + RR_OFF_CAM_POS, buf, sizeof(buf))) {
-            memcpy(&cam->pos, buf + 0x00, sizeof(RR_V3));
-            memcpy(&cam->rot, buf + (RR_OFF_CAM_ROT - RR_OFF_CAM_POS), sizeof(RR_Q4));
-            memcpy(&cam->fwd, buf + (RR_OFF_CAM_FWD - RR_OFF_CAM_POS), sizeof(RR_V3));
-            memcpy(&cam->right, buf + (RR_OFF_CAM_RIGHT - RR_OFF_CAM_POS), sizeof(RR_V3));
-            memcpy(&cam->up, buf + (RR_OFF_CAM_UP - RR_OFF_CAM_POS), sizeof(RR_V3));
-            cam->fov = g_fov;
-            /* CinemachineBrain.CurrentCameraState.Lens.FieldOfView is the
-             * blended vertical FOV, including aiming and camera transitions. */
-            uint64_t aim = g_aim_updater;
-            if (PL(aim) && PL(g_battle) && rr_u64(g_battle+RR_OFF_BATTLE_WORLD)==g_world &&
-                rr_u64(aim+RR_OFF_AIM_BATTLE)==g_battle && class_named(rr_u64(aim),"BattleAimTargetUpdater")) {
-                uint64_t brain = rr_u64(aim+RR_OFF_AIM_BRAIN);
-                float fov = 0; RR_V3 raw;
-                if (PL(brain) && class_named(rr_u64(brain),"CinemachineBrain") &&
-                    rr_read(brain+0xB0,&fov,sizeof(fov)) && rr_read(brain+0xFC,&raw,sizeof(raw)) &&
-                    isfinite(fov) && fov>10.0f && fov<170.0f &&
-                    isfinite(raw.x) && isfinite(raw.y) && isfinite(raw.z)) {
-                    float dx=raw.x-cam->pos.x, dy=raw.y-cam->pos.y, dz=raw.z-cam->pos.z;
-                    if (dx*dx+dy*dy+dz*dz < 25.0f) cam->fov=fov;
-                }
-            }
-            cam->valid = 1;
-            cam->model_source = g_cam_obj;
-            return 1;
+            memcpy(&model.pos, buf + 0x00, sizeof(RR_V3));
+            memcpy(&model.rot, buf + (RR_OFF_CAM_ROT - RR_OFF_CAM_POS), sizeof(RR_Q4));
+            memcpy(&model.fwd, buf + (RR_OFF_CAM_FWD - RR_OFF_CAM_POS), sizeof(RR_V3));
+            memcpy(&model.right, buf + (RR_OFF_CAM_RIGHT - RR_OFF_CAM_POS), sizeof(RR_V3));
+            memcpy(&model.up, buf + (RR_OFF_CAM_UP - RR_OFF_CAM_POS), sizeof(RR_V3));
+            model.valid = 1;
+            model.model_source = g_cam_obj;
+            model_ok = 1;
         }
     }
-    return read_camera_from_local(cam);
+
+    BRAIN_CAMERA brain;
+    int brain_err = 0;
+    int brain_ok = read_brain_camera(&brain, &brain_err);
+    float d2 = 0.0f;
+    int brain_near = 0;
+    if (brain_ok && brain.pose_ok && model_ok) {
+        float bdx = brain.pos.x - model.pos.x;
+        float bdy = brain.pos.y - model.pos.y;
+        float bdz = brain.pos.z - model.pos.z;
+        d2 = bdx*bdx + bdy*bdy + bdz*bdz;
+        /* A dormant or menu brain can be left far from the player's camera;
+         * only trust its lens while it still describes the third-person rig. */
+        brain_near = d2 <= 900.0f;
+    }
+
+    /* No camera model: the brain is the best pose available. */
+    if (!model_ok) {
+        if (brain_ok && brain.pose_ok) {
+            cam->pos = brain.pos;
+            cam->rot = brain.rot;
+            cam->fwd = brain.fwd;
+            cam->right = brain.right;
+            cam->up = brain.up;
+            cam->fov = brain.fov;
+            cam->lens_shift_x = brain.shift_x;
+            cam->lens_shift_y = brain.shift_y;
+            cam->dutch = brain.dutch;
+            cam->gate_fit = brain.gate_fit;
+            cam->sensor_w = brain.sensor_w;
+            cam->sensor_h = brain.sensor_h;
+            cam->pose_source = 1;
+            cam->fov_source = 1;
+            cam->brain_err = brain_err;
+            cam->model_fov = g_fov;
+            cam->valid = 1;
+            g_cam_fov_last = brain.fov;
+            return 1;
+        }
+        return read_camera_from_local(cam);
+    }
+
+    /* Project with the BattleCameraModel pose, which the game keeps on the
+     * rendered third-person rig, and take the lens from the brain: the model
+     * carries no FOV, and the rendered FOV changes with aim and vehicle speed
+     * (55..76 degrees), so a fixed 60 is what put markers off the model. */
+    *cam = model;   /* keep model_source for the refresh path */
+    cam->model_pos = model.pos;
+    cam->model_fwd = model.fwd;
+    cam->model_right = model.right;
+    cam->model_up = model.up;
+    cam->pose_source = 0;
+    cam->brain_err = brain_err;
+    cam->model_fov = g_fov;
+    if (brain_ok && (!brain.pose_ok || brain_near)) {
+        cam->fov = brain.fov;
+        cam->lens_shift_x = brain.shift_x;
+        cam->lens_shift_y = brain.shift_y;
+        cam->gate_fit = brain.gate_fit;
+        cam->sensor_w = brain.sensor_w;
+        cam->sensor_h = brain.sensor_h;
+        cam->fov_source = 1;
+        g_cam_fov_last = brain.fov;
+        if (brain.pose_ok) {
+            cam->brain_pos_delta = sqrtf(d2);
+            float dot = brain.fwd.x*model.fwd.x + brain.fwd.y*model.fwd.y + brain.fwd.z*model.fwd.z;
+            if (dot > 1.0f) dot = 1.0f;
+            if (dot < -1.0f) dot = -1.0f;
+            cam->brain_angle_delta = acosf(dot) * 180.0f / 3.14159265f;
+        }
+    } else {
+        cam->fov = g_cam_fov_last;
+        cam->fov_source = 0;
+    }
+    cam->valid = 1;
+    return 1;
 }
 
 /* Init. */
@@ -6226,6 +8317,7 @@ int game_init(void) {
     }
     runtime_load();
     chain_load("robrun_chain.txt");
+    g_cam_fov_last = g_fov;
 
     if (!g_cs_ready) { InitializeCriticalSection(&g_cache_cs); g_cs_ready = 1; }
     xf_pool_init();
@@ -6589,6 +8681,63 @@ static void snapshot_read_spread(uint64_t character, RR_PLAYER* out) {
     out->has_fake_spread_data = 1;
 }
 
+static int snapshot_position_ok(const float* f) {
+    return isfinite(f[0]) && isfinite(f[1]) && isfinite(f[2]) &&
+           fabsf(f[0]) <= 500000.0f && fabsf(f[1]) <= 500000.0f &&
+           fabsf(f[2]) <= 500000.0f;
+}
+
+/* Identity transform of a model that the streamer has not positioned yet.
+ * A real body almost never sits at the exact world origin; treating that value
+ * as "no position yet" removes the first-entry frames where boxes were painted
+ * at the origin. */
+static int snapshot_position_unplaced(const float* f) {
+    return fabsf(f[0]) < 0.05f && fabsf(f[1]) < 0.05f && fabsf(f[2]) < 0.05f;
+}
+
+/* Marker transform for one body. The simulated copy can exist before the
+ * streamer positions it: its transform then reads identity while the
+ * replicated server copy is already valid, which is what put ESP boxes in the
+ * sky at raid entry. Keep the interpolated copy for smooth motion, but use the
+ * replicated copy when the sim is unplaced or further from it than any normal
+ * interpolation lead. */
+static int read_body_transform(const ENT_CACHE* e, float f[6]) {
+    if (!e || !f || !PL(e->tr) || !rr_read(e->tr + RR_OFF_CTM_X, f, TR_READ_LEN)) return 0;
+    if (e->tr_sim && e->tr == e->tr_sim && PL(e->tr_server) && e->tr_server != e->tr_sim) {
+        float server[6];
+        if (rr_read(e->tr_server + RR_OFF_CTM_X, server, TR_READ_LEN)) {
+            int fallback = 0, reason = 0;
+            float sim[3] = { f[0], f[1], f[2] };
+            if (!snapshot_position_ok(f) && snapshot_position_ok(server)) {
+                memcpy(f, server, sizeof(server));
+                fallback = 1; reason = 1;
+            } else if (snapshot_position_ok(f) && snapshot_position_ok(server)) {
+                float dx = f[0] - server[0], dy = f[1] - server[1], dz = f[2] - server[2];
+                /* 30 m horizontal / 15 m vertical is far beyond a normal
+                 * replication lead, so a wider gap means the sim is stale. */
+                if (snapshot_position_unplaced(f) || dx * dx + dz * dz > 900.0f ||
+                    fabsf(dy) > 15.0f) {
+                    memcpy(f, server, sizeof(server));
+                    fallback = 1;
+                    reason = snapshot_position_unplaced(sim) ? 1 : 2;
+                }
+            }
+            if (fallback) {
+                static DWORD last_log;
+                DWORD now = GetTickCount();
+                if (!last_log || now - last_log >= 3000) {
+                    last_log = now;
+                    dlog("esp xf: id=%d reason=%d sim=%.1f,%.1f,%.1f server=%.1f,%.1f,%.1f",
+                         (int)e->id, reason, (double)sim[0], (double)sim[1], (double)sim[2],
+                         (double)server[0], (double)server[1], (double)server[2]);
+                }
+            }
+        }
+    }
+    if (!snapshot_position_ok(f) || snapshot_position_unplaced(f)) return 0;
+    return 1;
+}
+
 static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
     if (!out || max <= 0) return 0;
     BR_Config* cfg = br_get();
@@ -6666,9 +8815,8 @@ static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
         float f[6] = {0};
         if (snap[i].hidden_in_object) {
             f[0] = snap[i].hidden_pos.x; f[1] = snap[i].hidden_pos.y; f[2] = snap[i].hidden_pos.z;
-        } else if (!rr_read(snap[i].tr + RR_OFF_CTM_X, f, TR_READ_LEN)) continue;
-        if (!isfinite(f[0]) || !isfinite(f[1]) || !isfinite(f[2])) continue;
-        if (fabsf(f[0]) > 500000.0f || fabsf(f[1]) > 500000.0f || fabsf(f[2]) > 500000.0f) continue;
+            if (!snapshot_position_ok(f)) continue;
+        } else if (!read_body_transform(&snap[i], f)) continue;
 
         /* velocity from the previous sample, smoothed; resets on teleports */
         MOTION* m = motion_slot(snap[i].obj);
@@ -6689,11 +8837,43 @@ static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
         p->prone = -1;
         if (snap[i].cham_ready) p->cham_rig = snap[i].cham_native[0];
         p->health = -1;
+        p->crouch = snap[i].crouch;
+        p->knocked = snap[i].knocked;
+        p->knocked_state = -1;
+        p->knocked_src = snap[i].knocked_src;
+        p->ko_end = snap[i].ko_end;
+        p->rv_end = snap[i].rv_end;
+        p->kd_end = snap[i].kd_end;
+        uint64_t data = rr_u64(snap[i].obj + RR_OFF_CHAR_DATA);
+        uint64_t common = PL(data) ? rr_u64(data + RR_OFF_DATA_COMMON) : 0;
+        if (PL(common)) {
+            /* Death, crouch and knockout are replicated in the common data.
+             * The model-level IsDead handle can stay unset on a remote corpse
+             * whose rig is still in the world, so the replicated flag is the
+             * primary source for the ignore-dead switch. */
+            uint8_t flag = 0;
+            uint64_t ref = rr_u64(common + RR_OFF_COMMON_ISDEAD);
+            if (PL(ref) && rr_read(ref + RR_OFF_PRIM_VALUE, &flag, 1) && flag) p->dead = 1;
+            ref = rr_u64(common + RR_OFF_COMMON_CROUCH);
+            if (PL(ref) && rr_read(ref + RR_OFF_PRIM_VALUE, &flag, 1)) p->crouch = flag ? 1 : 0;
+            {
+                unsigned ksrc = 0;
+                int64_t ko = 0, rv = 0, kd = 0;
+                int kstate = knockout_classify(snap[i].obj, common, &ksrc, &ko, &rv, &kd);
+                if (kstate >= 0) {
+                    p->knocked = kstate > 0;
+                    p->knocked_state = kstate;
+                    p->knocked_src = ksrc;
+                }
+                p->ko_end = ko;
+                p->rv_end = rv;
+                p->kd_end = kd;
+            }
+        }
         /* Health feeds the aim and trigger filters as well as the bar: a corpse
          * reads zero and is filtered by the ignore-dead switch even when the
          * health column is hidden. */
         if (cfg->show_health || cfg->aim_enabled || cfg->trigger_enabled) {
-            uint64_t data = rr_u64(snap[i].obj + RR_OFF_CHAR_DATA);
             uint64_t private_data = PL(data) ? rr_u64(data + RR_OFF_DATA_PRIVATE) : 0;
             if (u_is(private_data, "BattleCharacterPrivateData")) {
                 uint64_t health = rr_u64(private_data + RR_OFF_PRIVATE_HEALTH); int32_t value = -1;
@@ -6701,9 +8881,8 @@ static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
                     value >= 0 && value <= 10000) p->health = value;
             }
         }
-        /* IsDead is a BoolData handle on the character. Reading it costs two
-         * loads and keeps the ESP colour and the aim filter honest while a body
-         * is still in the roster. */
+        /* Keep the character-level handle as a fallback for local prediction
+         * states that have not reached the replicated common data yet. */
         {
             uint64_t dead_data = rr_u64(snap[i].obj + RR_OFF_CHAR_ISDEAD);
             uint8_t is_dead = 0;
@@ -6711,8 +8890,6 @@ static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
                 p->dead = 1;
         }
         p->armor = snap[i].armor;
-        p->crouch = snap[i].crouch;
-        p->knocked = snap[i].knocked;
         p->local = snap[i].local;
         p->is_npc = snap[i].is_npc;
         if (cfg->show_spread_visualizer && p->local == RR_LOCAL_CONFIRMED)
@@ -6736,7 +8913,7 @@ static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
         p->head = p->pos;
         /* A seated body is much shorter than the standing estimate; 1.75 m
          * puts the box through the vehicle roof when the rig is unavailable. */
-        p->head.y += (snap[i].crouch == 1) ? 1.05f : (p->inveh ? 1.45f : 1.75f);
+        p->head.y += (p->crouch == 1) ? 1.05f : (p->inveh ? 1.45f : 1.75f);
         if(p->hidden_in_object)p->head=snap[i].hidden_anchor;
 
         /* Lead the replicated transform to the present. This runs before the
@@ -6764,14 +8941,28 @@ static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
                     s->changed = pose_now;
                 }
                 DWORD lead = pose_now - s->changed;
-                float speed = sqrtf(s->vel.x * s->vel.x + s->vel.z * s->vel.z);
-                if (lead >= 4 && lead <= 70 && speed >= 0.3f && speed <= 20.0f) {
+                /* The vertical component is bounded separately: a replicated
+                 * transform stepping over terrain (or a respawn/teleport) can
+                 * produce a large Y velocity that the horizontal speed clamp
+                 * never sees, which is what pushed distant fallback markers
+                 * above the model while driving. The total lead is capped too,
+                 * so one noisy sample cannot move a marker metres away. */
+                float speed = sqrtf(s->vel.x * s->vel.x + s->vel.y * s->vel.y +
+                                    s->vel.z * s->vel.z);
+                if (lead >= 4 && lead <= 70 && speed >= 0.3f && speed <= 35.0f &&
+                    fabsf(s->vel.y) <= 12.0f) {
                     float lead_s = (float)lead * 0.001f;
-                    p->pos.x += s->vel.x * lead_s;
-                    p->pos.y += s->vel.y * lead_s;
-                    p->pos.z += s->vel.z * lead_s;
+                    float lx = s->vel.x * lead_s, ly = s->vel.y * lead_s, lz = s->vel.z * lead_s;
+                    float l2 = lx * lx + ly * ly + lz * lz;
+                    if (l2 > 6.25f) {          /* 2.5 m ceiling */
+                        float scale = 2.5f / sqrtf(l2);
+                        lx *= scale; ly *= scale; lz *= scale;
+                    }
+                    p->pos.x += lx;
+                    p->pos.y += ly;
+                    p->pos.z += lz;
                     p->head = p->pos;
-                    p->head.y += (snap[i].crouch == 1) ? 1.05f : (p->inveh ? 1.45f : 1.75f);
+                    p->head.y += (p->crouch == 1) ? 1.05f : (p->inveh ? 1.45f : 1.75f);
                     replicated_lead_ms = lead;
                     ++ex_n;
                 }
@@ -6794,11 +8985,6 @@ static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
             }
         }
 
-        if (!p->hidden_in_object && (cfg->show_skeleton || cfg->aim_enabled) && snap[i].skel) {
-            int nb = build_bones(snap[i].skel, f[4], p->pos.x, p->pos.y, p->pos.z, p->bone);
-            p->nbones = (nb > 0 && nb <= RR_MAX_BONES) ? nb : 0;
-            if (p->nbones) memcpy(p->bone_group, g_skelcfg.group, sizeof(p->bone_group));
-        }
         int mesh_ok=0;
         /* Seated players need the rendered rig just as much as standing ones:
          * the replicated transform trails the vehicle and a fixed-height head
@@ -6820,6 +9006,15 @@ static int snapshot_read(RR_PLAYER* out, int max, RR_CAMERA* cam) {
             mesh_ok = reuse_mesh_pose(&snap[i], m, p,
                                       p->inveh ? p->pos : sampled_pos, pose_now);
             if (g_pose_diag_enabled && mesh_ok) ++g_pose_diag.reused_mesh;
+        }
+        /* Skeleton TRS is only the fallback pose; when the rendered rig has
+         * already published its joints, reading the whole skeleton array again
+         * is pure per-frame cost and its result was overwritten anyway. */
+        if (!mesh_ok && !p->hidden_in_object &&
+            (cfg->show_skeleton || cfg->aim_enabled) && snap[i].skel) {
+            int nb = build_bones(snap[i].skel, f[4], p->pos.x, p->pos.y, p->pos.z, p->bone);
+            p->nbones = (nb > 0 && nb <= RR_MAX_BONES) ? nb : 0;
+            if (p->nbones) memcpy(p->bone_group, g_skelcfg.group, sizeof(p->bone_group));
         }
         if (mesh_ok && !p->full_rig) {
             /* Anchor markers to the resolved rig for standing and seated players.
@@ -6973,11 +9168,16 @@ static int frame_clock_changed(const FRAME_CLOCK* a, const FRAME_CLOCK* b) {
            a->server != b->server || a->simulated != b->simulated || a->player != b->player;
 }
 
-/* Prone from geometry. A standing rig puts the head ~1.7 m above the feet,
- * crouch ~1.2 m, a body on the ground under 0.7 m. The lower bound rejects an
- * unresolved rig where both points collapsed to the same value. Runs after the
- * snapshot so it sees the final published feet/head, and it never overwrites a
- * value the reader already resolved. */
+/* Prone from geometry. A standing body puts the head about 1.7 m above the
+ * feet, a crouched one about 1.2 m and a body on the ground below 0.6 m.
+ *
+ * Only resolved rig points are used. The seven-joint fallback stores a fixed
+ * 1.75 m head estimate; feeding that estimate to the height test made every
+ * upright target look prone once the old knocked check also matched the
+ * wrong static enum item. For the seven-joint chain bone 0 is the validated
+ * mesh foot point, while a full rig publishes its feet in p->pos. Seated
+ * bodies are left unknown: a folded seat pose is not a prone pose, and a
+ * knocked-out occupant is already caught by p->knocked. */
 void rr_player_prone(RR_PLAYER* players, int count) {
     if (!players || count <= 0) return;
     if (count > RR_MAX_PLAYERS) count = RR_MAX_PLAYERS;
@@ -6985,29 +9185,13 @@ void rr_player_prone(RR_PLAYER* players, int count) {
         RR_PLAYER* p = &players[i];
         if (p->is_vehicle || p->is_loot) { p->prone = 0; continue; }
         /* An explicit knockout wins over the rig test. A knocked body can be
-         * folded into a seat or a ragdoll whose head still reads above the
-         * 0.70 m threshold, which is exactly the case Ignore prone missed. */
+         * folded into a seat or a ragdoll whose head still reads upright. */
         if (p->knocked) { p->prone = 1; continue; }
-        if (p->prone >= 0) continue;
-        if (p->crouch == 2) { p->prone = 1; continue; }
-        /* A resolved rig separates a flat body from a crouched one better than
-         * the fixed-height head estimate: the head-to-pelvis span collapses
-         * when the body is on the ground. Seated bodies fold into a short span
-         * too, so they are excluded. */
-        if (!p->inveh && p->crouch != 1 && p->nbones > 0) {
-            const int hb = p->bone_group[0], pb = p->bone_group[3];
-            if (hb >= 0 && pb >= 0 && hb < p->nbones && pb < p->nbones) {
-                const float dy = fabsf(p->bone[hb][1] - p->bone[pb][1]);
-                if (isfinite(dy) && dy > 0.05f) {
-                    p->prone = (dy < 0.30f) ? 1 : 0;
-                    continue;
-                }
-            }
-        }
-        if (!isfinite(p->head.y) || !isfinite(p->pos.y)) { p->prone = -1; continue; }
-        const float span = p->head.y - p->pos.y;
-        if (span <= 0.05f) { p->prone = -1; continue; }
-        p->prone = (span < 0.70f) ? 1 : 0;
+        if (p->inveh || p->nbones <= 0) { p->prone = -1; continue; }
+        const int hb = p->bone_group[0];
+        if (hb < 0 || hb >= p->nbones) { p->prone = -1; continue; }
+        const float feet_y = p->full_rig ? p->pos.y : p->bone[0][1];
+        p->prone = rr_prone_from_span(p->bone[hb][1], feet_y);
     }
 }
 
@@ -7080,6 +9264,9 @@ int game_w2s(const RR_CAMERA* cam, const RR_V3* world, int w, int h,
 
     float aspect = (h > 0) ? (float)w / (float)h : 1.7778f;
     float tan_half = tanf(cam->fov * 3.14159265f / 360.0f);
+    /* Lens shift is a physical-camera gate offset and this rig leaves it at
+     * zero; the reference projection ignores it, so do the same instead of
+     * risking a sign error on an unused field. */
     float ndc_x = (cx / cz) / (tan_half * aspect);
     float ndc_y = (cy / cz) / tan_half;
 
@@ -7115,7 +9302,10 @@ void game_w2s_many(const RR_CAMERA* cam, const RR_V3* world, int count, int w, i
         float depth=dx*fx+dy*fy+dz*fz;
         if (!isfinite(depth) || depth<=0.05f) continue;
         float x=(dx*rx+dy*ry+dz*rz)/depth, y=(dx*ux+dy*uy+dz*uz)/depth;
-        if (isfinite(x) && isfinite(y)) { xy[2*i]=w*0.5f+x*px; xy[2*i+1]=h*0.5f-y*py; }
+        if (isfinite(x) && isfinite(y)) {
+            xy[2*i]=w*0.5f+x*px;
+            xy[2*i+1]=h*0.5f-y*py;
+        }
     }
 }
 

@@ -30,8 +30,8 @@
 #define RR_OFF_INTERACT_POS_Z            0x18u  /* Models.Models.InteractPosition.InteractPositionModel.Z */
 #define RR_OFF_LOOK_MODEL                0x70u  /* Models.Models.BattleCharacter.BattleCharacterModel.LookDirection */
 #define RR_OFF_CHAR_SKELETON             0x138u  /* Models.Models.BattleCharacter.BattleCharacterModel.SkeletonModel */
-#define RR_OFF_CHAR_INVEH                0x1C8u  /* Models.Models.BattleCharacter.BattleCharacterModel.InVehicleModel */
-#define RR_OFF_CHAR_STATE                0x1E0u  /* Models.Models.BattleCharacter.BattleCharacterModel.StateModel */
+#define RR_OFF_CHAR_INVEH                0x1D0u  /* Models.Models.BattleCharacter.BattleCharacterModel.InVehicleModel */
+#define RR_OFF_CHAR_STATE                0x1E8u  /* Models.Models.BattleCharacter.BattleCharacterModel.StateModel */
 #define RR_OFF_COMMON_ITEM_IN_HANDS      0xB8u  /* Models.Data.BattleCharacterCommonData.ItemInHands */
 #define RR_OFF_INVEH_ID                  0x10u  /* Models.Models.InVehicle.InVehicleModel._entityId */
 #define RR_OFF_INVEH_TYPE                0x20u  /* Models.Models.InVehicle.InVehicleModel._vehicleType */
@@ -53,12 +53,14 @@
 #define RR_OFF_VOICE_USER_ID             0x18u  /* Game.Global.VoiceChat.VoiceChatRoomParticipantModel.ProductUserIdString */
 #define RR_OFF_VOICE_SPEAKING            0x21u  /* Game.Global.VoiceChat.VoiceChatRoomParticipantModel.IsSpeaking */
 #define RR_OFF_SLOTS_DICTIONARY          0x10u  /* Models.Models.BattleCharacterSlots.BattleCharacterSlotsModel._slots */
-#define RR_OFF_SLOT_DATA                 0x10u  /* Models.Models.BattleCharacterSlots.BattleCharacterSlotModel._data_1 */
+#define RR_OFF_SLOT_DATA                 0x10u  /* Models.Models.BattleCharacterSlots.BattleCharacterSlotModel._data */
 #define RR_OFF_SLOT_DESC                 0x18u  /* Models.Models.BattleCharacterSlots.BattleCharacterSlotModel.Description */
+#define RR_OFF_SLOT_NICKNAME             0x20u  /* Models.Models.BattleCharacterSlots.BattleCharacterSlotModel.Nickname (String) */
 #define RR_OFF_SLOT_ENTITY_ID            0x20u  /* Models.Data.BattleCharacterSlotData.EntityId */
-#define RR_OFF_SLOT_NICKNAME             0x30u  /* Models.Data.BattleCharacterSlotData.Nickname */
-#define RR_OFF_SLOT_USER_ID              0x40u  /* Models.Data.BattleCharacterSlotData.EOSProductUserId */
-#define RR_OFF_SEATS_DATA                0x10u  /* Models.Models.VehicleSeats.VehicleSeatsModel._data_1 */
+#define RR_OFF_SLOT_PUBLIC_ID_DATA       0x28u  /* Models.Data.BattleCharacterSlotData.PublicId */
+#define RR_OFF_SLOT_CLAN_TAG             0x30u  /* Models.Data.BattleCharacterSlotData.ClanTag */
+#define RR_OFF_SLOT_USER_ID              0x38u  /* Models.Data.BattleCharacterSlotData.EOSProductUserId */
+#define RR_OFF_SEATS_DATA                0x10u  /* Models.Models.VehicleSeats.VehicleSeatsModel._data */
 #define RR_OFF_SEAT_OCCUPIED             0x20u  /* Models.Data.Vehicle.VehicleSeatData.Occupied */
 #define RR_OFF_SEAT_ENTITY_ID            0x28u  /* Models.Data.Vehicle.VehicleSeatData.EntityId */
 #define RR_OFF_CAR_ID                    0x10u  /* Models.Models.Car.CarModel.Id */
@@ -72,7 +74,7 @@
 #define RR_OFF_HELI_TRANSFORM            0x70u  /* Models.Models.Helicopter.HelicopterModel.Transform */
 #define RR_OFF_HELI_SEATS                0x90u  /* Models.Models.Helicopter.HelicopterModel.Seats */
 #define RR_OFF_ENTRY_GAME                0x28u  /* Start.UnityEntry._game */
-#define RR_OFF_GAME_MODEL                0xD0u  /* Game.Game.GameModel */
+#define RR_OFF_GAME_MODEL                0xE0u  /* Game.Game.GameModel */
 #define RR_OFF_GAME_BATTLE               0x10u  /* Game.GameModel._battleModel */
 #define RR_OFF_BATTLE_ENTITIES           0x90u  /* Game.Battle.BattleModel.BattleEntitiesModel */
 #define RR_OFF_BATTLE_CAMERA             0x358u  /* Game.Battle.BattleModel.BattleCameraModel */

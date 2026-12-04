@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define BR_MAGIC 0x57444D31u
-#define BR_VERSION 27u
+#define BR_VERSION 36u
 #define BR_COLOR_COUNT 15
 
 /* Shared schema for the WebView, defaults and on-disk settings.
@@ -44,7 +44,7 @@ extern "C" {
     X(radar_on, 1, 0, 1) \
     X(radar_range, 150, 25, 500) \
     X(aim_enabled, 0, 0, 1) \
-    X(rage, 0, 0, 1) \
+    X(aim_mode, 1, 0, 1) \
     X(aa_show_fov, 1, 0, 1) \
     X(aim_fov, 100, 10, 300) \
     X(aim_key, 0x12, 1, 254) \
@@ -64,26 +64,12 @@ extern "C" {
     X(aim_bone_random, 0, 0, 1) \
     X(aim_bone_interval, 350, 50, 2000) \
     X(aa_los_on, 1, 0, 1) \
-    X(aa_closest_first, 0, 0, 1) \
+    X(aim_nearest_target, 0, 0, 1) \
+    X(aim_nearest_body, 0, 0, 1) \
     X(aim_require_fire, 0, 0, 1) \
     X(trigger_head_only, 0, 0, 1) \
     X(trigger_fov, 10, 1, 80) \
     X(trigger_los, 1, 0, 1) \
-    X(nospread, 1, 0, 1) \
-    X(norecoil_enabled, 0, 0, 1) \
-    X(norecoil_mode, 0, 0, 2) \
-    X(norecoil_strength, 100, 0, 200) \
-    X(norecoil_horizontal, 25, 0, 100) \
-    X(antiaim_enabled, 0, 0, 1) \
-    X(antiaim_mode, 0, 0, 3) \
-    X(antiaim_speed, 50, 1, 100) \
-    X(antiaim_range, 6, 1, 60) \
-    X(antiaim_key, 0, 0, 254) \
-    X(antiaim_model, 0, 0, 1) \
-    X(antiaim_model_mode, 0, 0, 3) \
-    X(antiaim_model_speed, 60, 1, 100) \
-    X(antiaim_model_range, 90, 1, 180) \
-    X(antiaim_flick, 0, 0, 1) \
     X(show_loot, 0, 0, 1) \
     X(show_loot_price, 1, 0, 1) \
     X(loot_price_source, 0, 0, 2) \
@@ -111,7 +97,16 @@ extern "C" {
     X(aim_ignore_party, 1, 0, 1) \
     X(aim_ignore_clan, 1, 0, 1) \
     X(aim_ignore_civilian, 0, 0, 1) \
-    X(aim_legit, 1, 0, 1)
+    X(aim_legit, 1, 0, 1) \
+    X(silent_aim, 0, 0, 1) \
+    X(silent_head, 90, 0, 100) \
+    X(silent_fire_ms, 120, 0, 1000) \
+    X(insta_loot, 1, 0, 1) \
+    X(autoloot, 1, 0, 1) \
+    X(autoloot_range, 12, 2, 50) \
+    X(autoloot_key, 0x45, 1, 254) \
+    X(menu_key, 0x70, 1, 254) \
+    X(insert_key, 0x2D, 1, 254)
 
 typedef struct BR_Config {
     unsigned int magic, version;

@@ -9,7 +9,7 @@ set "SYS=%~dp0rr_exec.sys"
 if not exist "%SYS%" ( echo [ERROR] Build first. & exit /b 1 )
 
 echo [1/4] Creating self-signed code-signing certificate...
-for /f "usebackq delims=" %%T in (`powershell -NoProfile -Command "$c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=RR Driver Signer' -CertStoreLocation Cert:\LocalMachine\My -KeyUsage DigitalSignature -FriendlyName 'RR Driver Signing' -NotAfter (Get-Date).AddYears(5); $c.Thumbprint"`) do set "THUMB=%%T"
+for /f "usebackq delims=" %%T in (`powershell -NoProfile -Command "$c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=RR Test Signing' -CertStoreLocation Cert:\LocalMachine\My -KeyUsage DigitalSignature -FriendlyName 'RR Driver Signing' -NotAfter (Get-Date).AddYears(5); $c.Thumbprint"`) do set "THUMB=%%T"
 if "!THUMB!"=="" ( echo [ERROR] Cert creation failed. & exit /b 1 )
 echo    Thumbprint: !THUMB!
 

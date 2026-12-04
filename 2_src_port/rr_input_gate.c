@@ -32,6 +32,12 @@ static HWND g_hwnd;
 static volatile LONG g_open;
 static int g_installed;
 
+/* Wheel notches accumulated from the messages the gate swallows while the
+ * panel is open. The panel cannot hook the game's input loop, so the window
+ * procedure that already filters those messages is the clean place to keep
+ * the delta; the render thread drains it once per frame. */
+static volatile LONG g_wheel;
+
 /* The swapchain window and, when it is a child, its top-level owner. */
 #define GATE_MAX_WINDOWS 4
 static HWND    g_sub_hwnd[GATE_MAX_WINDOWS];
@@ -156,6 +162,11 @@ static LRESULT CALLBACK gate_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 
     if (InterlockedCompareExchange(&g_open, 0, 0)) {
         if (msg == WM_SETCURSOR) return TRUE;
+        if (msg == WM_MOUSEWHEEL) {
+            InterlockedExchangeAdd(&g_wheel, (LONG)(short)HIWORD(wp));
+            return 0;
+        }
+        if (msg == WM_MOUSEHWHEEL) return 0;
         {
             const int vk = gate_release_vk(msg, wp);
             if (vk >= 0) {
@@ -272,6 +283,10 @@ void rr_gate_remove(void) {
     gate_restore();
     g_hwnd = NULL;
     g_installed = 0;
+}
+
+int rr_gate_take_wheel(void) {
+    return (int)InterlockedExchange(&g_wheel, 0);
 }
 
 void rr_gate_set_open(int open) {

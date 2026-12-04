@@ -40,6 +40,15 @@ int rr_safemap_dll(uint32_t pid, const char* dll_path, RR_SAFEMAP_RESULT* out,
 uint64_t rr_safemap_peb(HANDLE proc);
 int rr_safemap_module(HANDLE proc, uint64_t peb, const char* name, uint64_t* base);
 
+/* Map through a handle that was opened before the anti-cheat protected the
+ * process. Pass NULL to go back to opening one per call. */
+void rr_safemap_use_handle(HANDLE proc);
+
+/* Thread handles taken in the same window. The APC is queued through these
+ * first, because EAC strips THREAD_SET_CONTEXT from later OpenThread calls the
+ * same way it strips PROCESS_VM_OPERATION from later OpenProcess calls. */
+void rr_safemap_use_thread(HANDLE thread);
+
 #ifdef __cplusplus
 }
 #endif

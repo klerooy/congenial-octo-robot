@@ -97,7 +97,7 @@ static int rr_hide_slots_read(uint64_t battle_model,RR_HIDE_SLOT* out,int max) {
         item->id=id;item->description=key;item->model=slot;item->data=data;item->voice_hide_id=-1;
         value=rr_u64(data+RR_OFF_SLOT_USER_ID);
         if(rr_hide_string(rr_u64(value+0x18),item->user,sizeof(item->user)))item->identity=rr_hide_identity(item->user);
-        value=rr_u64(data+RR_OFF_SLOT_NICKNAME);u_string(rr_u64(value+0x18),item->name,sizeof(item->name));
+        value=rr_u64(slot+RR_OFF_SLOT_NICKNAME);u_string(value,item->name,sizeof(item->name));
     }
     return count;
 }

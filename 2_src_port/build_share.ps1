@@ -1,4 +1,4 @@
-# build_share.ps1 - rebuild the payload and assemble the folder that goes to
+﻿# build_share.ps1 - rebuild the payload and assemble the folder that goes to
 # another machine, then zip it.
 #
 # What ships and why:
@@ -127,39 +127,47 @@ RRTool - in-process build for ROB RUN
 
 WHAT THIS IS
   An overlay payload that runs inside the game: player and loot ESP, aim with
-  a closed-loop mouse lock, anti-aim, radar and auto-loot. The payload owns no
-  thread of its own; everything runs inside the game's present hook, because
-  Easy Anti-Cheat terminates created threads.
+  a closed-loop mouse lock, radar, auto-loot and an insta-loot reveal
+  fast-forward. The payload owns no thread of its own; everything runs inside
+  the game's present hook, because Easy Anti-Cheat terminates created threads.
 
 BEFORE YOU START
   * Windows 10/11 x64, the game installed through Steam (app id 4262460)
   * run from a folder whose path is plain ASCII: C:\RRTool is right,
     C:\Users\<name>\<cyrillic folder>\ is not - the mapper narrows paths
     with the ANSI code page
-  * an administrator prompt appears once. The kernel services need it.
-  * on the first run after a reboot close the game if it is open: the
-    anti-cheat refuses driver loads while it runs. Later runs reuse the loaded
-    drivers and do not care.
+  * the default run needs no administrator prompt and loads no driver. The
+    optional -Drivers path does need admin: it registers kernel services and
+    stops the anti-cheat once to load them.
+  * -Drivers on the first run after a reboot: close the game if it is open,
+    the anti-cheat refuses driver loads while it runs. Later runs reuse the
+    loaded drivers and do not care.
 
 RUN
   1. double-click RRTool.exe
-  2. it elevates itself, registers rr_exec + kernel-mode, stops the anti-cheat
-     service, loads the pair through the borrowed driver and proves the
-     channel. Each of those steps is skipped on a later run, when it is
-     already up.
-  3. it launches the game through Steam, or takes the window that is already
-     open, waits for a hub scene instead of a fixed delay, maps the payload
-     once and reports whether frames are moving
+  2. it takes the no-driver path: no admin prompt, no service, no image. It
+     waits for ROB RUN.exe, takes the process and thread handles the moment
+     the process appears, launches the game through Steam, waits until the
+     renderer is up, and maps the payload once through QueueUserAPC.
+  3. -Drivers instead runs the kernel chain: it elevates itself, registers
+     rr_exec + kernel-mode, stops the anti-cheat service, loads the pair
+     through the borrowed driver and proves the channel. Each of those steps
+     is skipped on a later run, when it is already up.
   4. running it again is harmless: a process that already carries the payload
      is detected and left alone. A second map would hook Present twice.
-  5. in game: F1 opens the panel, INSERT closes it. The panel is mouse driven:
-     left-click the left half of a row to decrease, the right half to increase,
-     click the key column to rebind. Settings are saved to
-     C:\Users\Public\rr_int.ini and survive restarts.
+  5. in game: F1 opens the panel; F1 or Esc closes it. INSERT toggles the
+     overlay itself. The panel is a six-tab window (Players, Labels, Loot,
+     Aim, Radar, Colors): click a checkbox to toggle, drag a slider bar to set
+     its value, click a combo to pick an entry, and click a key button then
+     press the new key to rebind. The wheel scrolls a tall page; Escape closes
+     an open dropdown first. Settings are saved to
+     %LOCALAPPDATA%\RobRun\rr_int.ini and survive restarts.
 
 COMMANDS
-  RRTool.exe                the whole chain, nothing to type
+  RRTool.exe                the whole chain, driverless by default
   RRTool.exe -NoPause       same, but close the window instead of waiting
+  RRTool.exe -Driverless    explicit form of the default: no drivers at all
+  RRTool.exe -Drivers       the kernel chain (admin, stops the anti-cheat once)
   RRTool.exe -MapOnly       map into a game that is already at the menu
   RRTool.exe -NoGame        drivers only; start the game yourself, then run
                             RRTool.exe -MapOnly
@@ -170,7 +178,27 @@ COMMANDS
   RRTool.exe -AppId 12345   a different Steam app id
   RRTool.bat                the same chain as a script, same switches
 
-WHAT CAN STOP IT (all three are machine settings, not bugs)
+TWO WAYS IN
+  driverless       the default. No service, no image, no admin prompt. Start it
+                   before the game (RRTool.exe does that for you): it waits for
+                   ROB RUN.exe, and the moment the process appears it opens the
+                   process handle and the thread handles, then maps once the
+                   renderer is up through QueueUserAPC. The early handles
+                   matter because EAC strips PROCESS_VM_OPERATION and
+                   THREAD_SET_CONTEXT from every handle opened after it protects
+                   the game - measured: OpenProcess succeeds, then VirtualAllocEx
+                   fails with error 5, and a later OpenThread loses the right to
+                   queue an APC. If the mapper says the handle "cannot write",
+                   the game was already up when it started; close the game and
+                   run again.
+  -Drivers         the kernel pair. Needs admin, stops the anti-cheat once for
+                   the driver load, then maps through the rr_exec channel.
+                   Highest success rate, but two kernel images stay in the
+                   module list until the next reboot - and those images are
+                   exactly what the anti-cheat flagged here, so this path is
+                   opt-in and not the default.
+
+WHAT CAN STOP THE -DRIVERS PATH (all three are machine settings, not bugs)
   * vulnerable-driver blocklist - Windows 11 ships it on, and it refuses the
     borrowed driver by name, so the stage fails before it does anything.
     Run: RRTool.bat -DisableBlocklist  then reboot if the stage still refuses.
@@ -182,18 +210,18 @@ WHAT CAN STOP IT (all three are machine settings, not bugs)
     file goes missing from the archive, restore protection after the run.
 
 FILES
-  RRTool.exe                double-click entry: elevation + RRTool.ps1 -Auto
+  RRTool.exe                double-click entry: driverless by default
   rr_probe.exe              console: channel proof, manual map, diagnostics
-  rr_exec4.sys              channel driver (OP_PROTECT)
+  rr_exec4.sys              channel driver, -Drivers only (OP_PROTECT)
   payload\rr_int.dll        the payload
-  payload\kernel-mode.sys   companion driver
+  payload\kernel-mode.sys   companion driver, -Drivers only
   byovd\                    borrowed signed driver (base64) + the stage script
   RRTool.ps1 / RRTool.bat   the chain itself
   play.ps1                  Steam handoff + anti-cheat gate check
   SHA256SUMS.txt            checksums of everything above
 
 IF THE MAP FAILS
-  The payload logs to C:\Users\Public\rr_int.log. If that file grew while the
+  The payload logs to %LOCALAPPDATA%\RobRun\rr_int.log. If that file grew while the
   map printed no answer, the image is already in - the tool treats that as
   loaded and will refuse to map a second time on the next run. Restart the game
   to start clean, then run RRTool.exe again.

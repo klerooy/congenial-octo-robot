@@ -18,7 +18,7 @@ cd /d "%~dp0"
 
 set "VS="
 for %%P in (
-    "C:\Program Files\Microsoft Visual Studio\18\Community"
+    "C:\Program Files\Microsoft Visual Studio\18\Insiders"
     "C:\Program Files\Microsoft Visual Studio\18\Professional"
     "C:\Program Files\Microsoft Visual Studio\2022\Community"
     "C:\Program Files\Microsoft Visual Studio\2022\Professional"
@@ -41,9 +41,10 @@ cl %CFLAGS% /c rr_il.c /Fo:rr_probe_il.obj || goto fail
 cl %CFLAGS% /c rr_exec.c /Fo:rr_probe_exec.obj || goto fail
 cl %CFLAGS% /c rr_map.c /Fo:rr_probe_map.obj || goto fail
 cl %CFLAGS% /c rr_mmap.c /Fo:rr_probe_mmap.obj || goto fail
+cl %CFLAGS% /c rr_safemap.c /Fo:rr_probe_safemap.obj || goto fail
 echo [2/2] link
 link /nologo /SUBSYSTEM:CONSOLE /MACHINE:X64 /OUT:rr_probe.exe ^
-  rr_probe_main.obj rr_probe_mem.obj rr_probe_il.obj rr_probe_exec.obj rr_probe_map.obj rr_probe_mmap.obj ^
+  rr_probe_main.obj rr_probe_mem.obj rr_probe_il.obj rr_probe_exec.obj rr_probe_map.obj rr_probe_mmap.obj rr_probe_safemap.obj ^
   kernel32.lib advapi32.lib user32.lib ntdll.lib || goto fail
 
 echo.

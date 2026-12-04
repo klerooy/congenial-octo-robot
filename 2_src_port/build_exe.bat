@@ -6,10 +6,14 @@ setlocal
 cd /d "%~dp0"
 
 set VCVARS=
+rem Same installs build_int.bat probes: this machine carries the Visual Studio
+rem 18 preview, not 2022, so the 2022-only list missed it.
 for %%p in (
-    "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+    "C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Auxiliary\Build\vcvars64.bat"
+    "C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\vcvars64.bat"
     "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
-    "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
+    "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"
+    "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 ) do if not defined VCVARS if exist %%p set VCVARS=%%p
 if not defined VCVARS (
     echo NO_VCVARS: vcvars64.bat not found

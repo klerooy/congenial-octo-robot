@@ -8,12 +8,13 @@
 #   * removes DISABLE_INTEGRITY_CHECKS from loadoptions, if present
 #   * restores the stock g_CiOptions value (0x16) when the channel is up
 #   * stops/deletes rr_exec, kernel-mode, WmPort and the old WmPort key
-#   * moves the RobRunESP runtime artifacts out of the game folder
+#   * moves the runtime artifacts out of the game folder
 #
 # It does NOT reboot. Reboot manually after it finishes.
 
 $ErrorActionPreference = 'Continue'
-$log = 'C:\Users\Public\rr_fix.log'
+$log = Join-Path $env:LOCALAPPDATA 'RobRun\rr_fix.log'
+New-Item -ItemType Directory -Path (Split-Path -Parent $log) -Force | Out-Null
 
 function Log([string]$m) {
     $line = '[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $m
@@ -90,17 +91,60 @@ foreach ($svc in @('kernel-mode', 'rr_exec', 'rr_exec4', 'rr_exec5', 'WmPort')) 
     }
 }
 
-# Keep the cheat's scan logs, but out of the EAC-protected game folder.
-$game = 'D:\SteamLibrary\steamapps\common\Rob Run'
+# Keep the cheat's scan logs, but out of the EAC-protected game folder. The
+# install can be on any Steam library, so ask Steam where it is instead of
+# assuming D:\SteamLibrary (this machine has it under Program Files (x86)).
+$game = $null
+$steamRoots = New-Object System.Collections.Generic.List[string]
+$steamPath = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Valve\Steam' `
+                  -Name SteamPath -ErrorAction SilentlyContinue).SteamPath
+if ($steamPath) { $steamRoots.Add($steamPath) }
+foreach ($root in @('C:\Program Files (x86)\Steam', 'C:\Program Files\Steam',
+                    'D:\SteamLibrary', 'E:\SteamLibrary')) {
+    if (Test-Path -LiteralPath $root) { $steamRoots.Add($root) }
+}
+foreach ($root in $steamRoots) {
+    $vdf = Join-Path $root 'steamapps\libraryfolders.vdf'
+    if (Test-Path -LiteralPath $vdf) {
+        foreach ($m in [regex]::Matches((Get-Content -LiteralPath $vdf -Raw),
+                                        '(?im)^\s*"path"\s*"([^"]+)"')) {
+            $p = $m.Groups[1].Value -replace '\\\\', '\'
+            if (Test-Path -LiteralPath $p) { $steamRoots.Add($p) }
+        }
+    }
+}
+foreach ($root in $steamRoots) {
+    $c = Join-Path $root 'steamapps\common\Rob Run'
+    if (Test-Path -LiteralPath $c) { $game = $c; break }
+}
 $dest = 'C:\Users\adm\Desktop\123\logs'
 if (-not (Test-Path -LiteralPath $dest)) {
     New-Item -ItemType Directory -Path $dest -Force | Out-Null
 }
-foreach ($f in @('robrun_runtime.txt', 'discovery.log')) {
-    $src = Join-Path $game $f
-    if (Test-Path -LiteralPath $src) {
-        Move-Item -LiteralPath $src -Destination (Join-Path $dest $f) -Force
-        Log ('moved {0}' -f $f)
+if ($game) {
+    Log ('game folder: {0}' -f $game)
+    foreach ($f in @('robrun_runtime.txt', 'discovery.log', 'robrun_chain.txt',
+                     'rig-name-mismatches.log', 'rig-mapping-missing.log',
+                     'classscan.log', 'nodescan.log')) {
+        $src = Join-Path $game $f
+        if (Test-Path -LiteralPath $src) {
+            Move-Item -LiteralPath $src -Destination (Join-Path $dest $f) -Force
+            Log ('moved {0}' -f $f)
+        }
+    }
+} else {
+    Log 'game folder not found; no artifacts moved'
+}
+
+# Verify the module list. kernel-mode has no unload path, so it is expected to
+# remain until the reboot; rr_exec should be gone once its service stopped.
+if (Test-Path -LiteralPath $probe) {
+    $k = & $probe kmods 2>&1 | Out-String
+    $left = @($k -split "`r?`n" | Where-Object { $_ -match 'rr_exec|kernel-mode' })
+    if ($left.Count) {
+        Log ('still in the module list: ' + (($left | ForEach-Object { $_.Trim() }) -join '; '))
+    } else {
+        Log 'module list: no rr_exec / kernel-mode'
     }
 }
 

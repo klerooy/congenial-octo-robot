@@ -11,6 +11,7 @@ cd /d "%~dp0"
 
 set "VS="
 for %%P in (
+    "C:\Program Files\Microsoft Visual Studio\18\Insiders"
     "C:\Program Files\Microsoft Visual Studio\18\Community"
     "C:\Program Files\Microsoft Visual Studio\18\Professional"
     "C:\Program Files\Microsoft Visual Studio\2022\Community"
@@ -47,8 +48,6 @@ cl %CFLAGS% /c rr_chain.c /Fo:rr_chain.obj || goto fail
 echo [6/9] rr_draw.c
 cl %CFLAGS% /c rr_draw.c /Fo:rr_draw.obj || goto fail
 cl %CFLAGS% /c rr_aim.c /Fo:rr_aim.obj || goto fail
-cl %CFLAGS% /c rr_recoil.c /Fo:rr_recoil.obj || goto fail
-cl %CFLAGS% /c rr_antiaim.c /Fo:rr_antiaim.obj || goto fail
 cl %CFLAGS% /c rr_dupe.c /Fo:rr_dupe.obj || goto fail
 cl %CFLAGS% /c rr_il.c /Fo:rr_il.obj || goto fail
 cl %CFLAGS% /c rr_exec.c /Fo:rr_exec.obj || goto fail
@@ -68,7 +67,7 @@ echo [9/9] resources + link
 rc /nologo /fo app.res app.rc || goto fail
 link /nologo /SUBSYSTEM:WINDOWS /MACHINE:X64 /OUT:RobRunPort.exe ^
   rr_esp.obj rr_game.obj rr_mem.obj rr_unity.obj rr_chain.obj rr_draw.obj rr_aim.obj ^
-  rr_recoil.obj rr_antiaim.obj rr_dupe.obj rr_il.obj rr_exec.obj ^
+  rr_dupe.obj rr_il.obj rr_exec.obj ^
   rr_los_geom.obj rr_los_capture.obj rr_los_runtime.obj rr_los.obj rr_spawn.obj ^
  rr_nodescan.obj rr_classscan.obj rr_find.obj ^
   gpu.obj menu_webview.obj app.res ^

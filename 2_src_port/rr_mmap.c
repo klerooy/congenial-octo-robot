@@ -481,6 +481,124 @@ static int img_tls_install(uint32_t pid, uint64_t base, const IMG* im, int* slot
                      "carry no TLS and use FLS, refusing to map\n", im->tls_rva);
     return 0;
 }
+
+/* Replace the one RWX allocation with the protections the section table asks
+ * for, and remove the header page. A scanner that walks private memory looking
+ * for an `MZ` finds nothing, and the code pages are no longer writable, so the
+ * image stops looking like a loader-mapped module that was never registered.
+ *
+ * This runs after the entry point returned: the CRT reads its own PE header
+ * during startup, and the payload reads SizeOfImage there to learn its span.
+ * A refusal is fatal: continuing would leave the allocation writable, which is
+ * the state this pass exists to remove. The payload keeps all mutable state in
+ * .data, so an RX .text and an R .rdata do not interfere with it. */
+static int img_harden(uint32_t pid, uint64_t base, const IMG* im, FILE* log) {
+    uint8_t zeros[0x1000];
+    uint64_t first_va = ~0ULL;
+    uint64_t hdr_end;
+    int i;
+
+    for (i = 0; i < im->nsec; ++i) {
+        uint32_t vsize, va, rawsize, raw;
+        section(im, i, &vsize, &va, &rawsize, &raw);
+        if (va < first_va) first_va = va;
+    }
+    hdr_end = ((uint64_t)im->size_headers + 0xFFF) & ~0xFFFull;
+    if (hdr_end > 0x1000) hdr_end = 0x1000;
+    /* Never wipe bytes that belong to a section. A normal image starts its
+     * first section at RVA 0x1000; one that starts at 0 has no header page at
+     * all, and the gap pass below still makes that page read-only. */
+    if (hdr_end > first_va) hdr_end = first_va;
+
+    if (hdr_end) {
+        memset(zeros, 0, sizeof zeros);
+        if (!wr_chunk(pid, base, zeros, (size_t)hdr_end)) {
+            if (log) fprintf(log, "  harden: header wipe refused\n");
+            return 0;
+        }
+        /* Header page first, while the rest is still executable: a whole-image
+         * PAGE_READONLY pass would make .text non-executable for as long as the
+         * driver takes to answer the next request, and the game calls the
+         * Present hook on its render thread throughout the map. */
+        {
+            long status = 0;
+            unsigned stage = 0;
+            uint32_t old = 0;
+            if (!rr_exec_protect(pid, base, hdr_end, PAGE_READONLY,
+                                 &status, &stage, &old) || status < 0) {
+                if (log) fprintf(log, "  harden: header protect refused "
+                                      "(stage %u status %ld)\n", stage, status);
+                return 0;
+            }
+        }
+    }
+
+    for (i = 0; i < im->nsec; ++i) {
+        uint32_t vsize, va, rawsize, raw, chars = 0;
+        uint64_t start, end;
+        uint32_t prot;
+        long status = 0;
+        unsigned stage = 0;
+        uint32_t old = 0;
+
+        section(im, i, &vsize, &va, &rawsize, &raw);
+        memcpy(&chars, im->sec + (size_t)i * 40 + 36, 4);
+        if (!vsize) continue;
+        start = base + ((uint64_t)va & ~0xFFFull);
+        end = (base + (uint64_t)va + vsize + 0xFFF) & ~0xFFFull;
+        if (end <= start) continue;
+        if (chars & IMAGE_SCN_MEM_EXECUTE)
+            prot = (chars & IMAGE_SCN_MEM_WRITE) ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
+        else
+            prot = (chars & IMAGE_SCN_MEM_WRITE) ? PAGE_READWRITE : PAGE_READONLY;
+        if (!rr_exec_protect(pid, start, end - start, prot, &status, &stage, &old) ||
+            status < 0) {
+            if (log) fprintf(log, "  harden: section %d protect 0x%X refused "
+                                  "(stage %u status %ld)\n", i, prot, stage, status);
+            return 0;
+        }
+        if (log) fprintf(log, "  harden: section %d va=0x%X span=0x%llX prot=0x%X\n",
+                         i, va, (unsigned long long)(end - start), prot);
+    }
+
+    /* Any page the header/section ranges do not name still carries the RWX
+     * protection of the allocation. Our images are fully covered, so this is
+     * normally a no-op; it exists so a layout change cannot leave an RWX tail
+     * behind. The pass runs after the final protections, so it can only lower
+     * an uncovered page to read-only, never expose a window where .text is not
+     * executable. */
+    {
+        uint64_t page;
+        for (page = base; page < base + im->size_image; page += 0x1000) {
+            uint32_t off = (uint32_t)(page - base);
+            int covered = off < hdr_end;
+            for (i = 0; i < im->nsec && !covered; ++i) {
+                uint32_t vsize, va, rawsize, raw;
+                uint64_t s, e;
+                section(im, i, &vsize, &va, &rawsize, &raw);
+                if (!vsize) continue;
+                s = (uint64_t)va & ~0xFFFull;
+                e = ((uint64_t)va + vsize + 0xFFF) & ~0xFFFull;
+                if ((uint64_t)off >= s && (uint64_t)off < e) covered = 1;
+            }
+            if (!covered) {
+                long status = 0;
+                unsigned stage = 0;
+                uint32_t old = 0;
+                if (!rr_exec_protect(pid, page, 0x1000, PAGE_READONLY,
+                                     &status, &stage, &old) || status < 0) {
+                    if (log) fprintf(log, "  harden: gap page 0x%X protect refused "
+                                          "(stage %u status %ld)\n", off, stage, status);
+                    return 0;
+                }
+                if (log) fprintf(log, "  harden: gap page 0x%X -> R\n", off);
+            }
+        }
+    }
+    if (log) fprintf(log, "  harden: header page zeroed, sections protected\n");
+    return 1;
+}
+
 int rr_manual_map(uint32_t pid, const char* dll_path, RR_MMAP* out, FILE* log) {
     IMG im;
     uint64_t base = 0;
@@ -508,6 +626,12 @@ int rr_manual_map(uint32_t pid, const char* dll_path, RR_MMAP* out, FILE* log) {
                             &ret, &waited, log))
             return 0;
     }
+
+    /* Only after DllMain: the CRT reads its own PE header during startup, and
+     * the payload reads SizeOfImage there to learn its span. Once the entry
+     * point has returned, the image is live and initialized, and the section
+     * table is no longer needed by either side. */
+    if (!img_harden(pid, base, &im, log)) return 0;
 
     if (out) {
         out->base = base;

@@ -10,7 +10,6 @@
 #include <mmsystem.h>
 #include <string.h>
 #include "rr_los.h"
-#include "rr_mem.h"
 #include "rr_input_gate.h"
 
 #define RR_AIM_DEG (180.0f / 3.14159265f)
@@ -45,9 +44,6 @@
 #define AIM_LEGIT_REACTION_MS 100
 #define AIM_LEGIT_MAX_DPS     900
 #define AIM_LEGIT_GRACE_MS    250
-/* Nospread is a write; keep it to the shot window plus a short tail instead of
- * rewriting the carriers on every idle frame. */
-#define AIM_NOSPREAD_TAIL_MS  120
 
 /* Humanization. The offset is expressed in reference pixels so it means the
  * same angular wobble at every resolution and zoom. Two incommensurate sine
@@ -57,10 +53,8 @@
 
 /* Last decision, read by the host's footer and throttled diagnostics. */
 static RR_AIM_FRAME g_frame;
-static int g_nospread_writes;
 
 void rr_aim_frame_stats(RR_AIM_FRAME* out) { if (out) *out = g_frame; }
-int rr_nospread_writes(void) { return g_nospread_writes; }
 
 static int aim_visible_point_bone(const RR_PLAYER* p, int group, const RR_CAMERA* cam,
                                   int width, int height, RR_V3* out, int* bone,
@@ -72,6 +66,7 @@ static int aim_bone_point(const RR_PLAYER* p, int group, int bone, const RR_CAME
 static int aim_random_bone(const RR_PLAYER* p, int group, int current, unsigned now,
                            int interval_ms, int force);
 static void aim_random_bone_reset(void);
+static void aim_silent_reset(void);
 
 /* A seated character's replicated transform can trail the rendered rig by more
  * than a metre, so the body-relative sanity bound is wider in a vehicle. */
@@ -86,18 +81,49 @@ static int aim_clear_static_path(RR_V3 start, RR_V3 end) {
     return rr_los_check_static(start, end) == RR_LOS_CLEAR;
 }
 
+/* Steering fails open on UNKNOWN: an unresolved trace means the collision
+ * worker has not classified the ray, not that a wall was measured. Only a
+ * BLOCKED result rejects a steering point. Firing keeps the strict test. */
+static int aim_clear_static_path_soft(RR_V3 start, RR_V3 end) {
+    return rr_los_check_static(start, end) != RR_LOS_BLOCKED;
+}
+
 /* The target-filter panel is authoritative for aim and trigger. IsDead can
  * stay unresolved on a fresh corpse, so a zero health value counts as dead
- * while the switch is on. Knocked-out bodies are prone even when the rig or a
- * seat pose would otherwise resolve as standing. The switches are read from
- * the shared config every pick, so flipping one takes effect on the next
- * frame. */
+ * while the switch is on. "Ignore prone" follows the replicated down state:
+ * a running knockout, revive or knockdown window on the body, or a knockout
+ * animation when the timer has not replicated. The bone-span heuristic is
+ * deliberately not consulted here: the replicated window is what the server
+ * uses, so a downed or ragdolled player is filtered the moment the state
+ * arrives and a standing body is never dropped by a bad rig sample. The
+ * switches are read from the shared config every pick, so flipping one takes
+ * effect on the next frame. */
 static int aim_target_ignored(const RR_PLAYER* p, const BR_Config* config) {
     if (!p || !config) return 1;
     if (config->aim_ignore_dead && (p->dead || p->health == 0)) return 1;
-    if (config->aim_ignore_prone && (p->prone == 1 || p->knocked)) return 1;
+    if (config->aim_ignore_prone && p->knocked) return 1;
     if (config->aim_ignore_civilian && rr_role_category(p->role) == RR_ROLE_CIVILIAN) return 1;
     return 0;
+}
+
+/* FACE, HANDS and FEET are renderer-rig groups: a body whose mesh pose failed
+ * the distance gate keeps only the seven-joint fallback, where those groups do
+ * not exist. Aim the nearest coarse joint instead of dropping the target until
+ * the rig resolves again. */
+static int aim_group_for_target(int group, const RR_PLAYER* p) {
+    if (!p || p->full_rig) return group;
+    if (group == RR_AIM_FACE) return RR_AIM_HEAD;
+    if (group == RR_AIM_HANDS) return RR_AIM_ARMS;
+    if (group == RR_AIM_FEET) return RR_AIM_LEGS;
+    return group;
+}
+
+/* Effective joint group. "Nearest body part" is a strategy override: every
+ * body joint competes and the joint nearest the crosshair wins, regardless of
+ * the stored bone selection. */
+static int aim_config_group(const BR_Config* config) {
+    if (!config) return RR_AIM_HEAD;
+    return config->aim_nearest_body ? RR_AIM_CLOSEST : config->aa_bone;
 }
 
 RR_AIM_PICK rr_aim_pick(const RR_PLAYER* players, int count, const RR_CAMERA* camera,
@@ -114,7 +140,7 @@ RR_AIM_PICK rr_aim_pick(const RR_PLAYER* players, int count, const RR_CAMERA* ca
     /* A lock may follow the target a little outside the acquisition ring, but
      * not across the whole screen where it would yank the view. */
     float limit = radius * radius * (locked_addr ? 4.0f : 1.0f);
-    int group = config->aa_bone;
+    int group = aim_config_group(config);
     for (int i = 0; i < count; ++i) {
         const RR_PLAYER* p = &players[i];
         if (locked_addr && (p->addr != locked_addr || p->id != locked_id)) continue;
@@ -122,10 +148,11 @@ RR_AIM_PICK rr_aim_pick(const RR_PLAYER* players, int count, const RR_CAMERA* ca
         if (aim_target_ignored(p, config)) continue;
         if (!rr_relationship_allowed(p->relationships, config->aim_targets & RR_REL_CLAN, config->aim_targets & RR_REL_POLICE, config->aim_targets & RR_REL_PARTY)) continue;
         if (!isfinite(p->dist) || (config->aa_dist > 0 && p->dist > (float)config->aa_dist)) continue;
+        const int tgroup = aim_group_for_target(group, p);
         /* A seated occupant is inside their own vehicle; ignore runtime hulls
          * for that ray while keeping the static wall test. */
         int (*target_clear)(RR_V3, RR_V3) =
-            clear ? (p->inveh ? aim_clear_static_path : clear) : NULL;
+            clear ? (p->inveh ? aim_clear_static_path_soft : clear) : NULL;
 
         float sx = 0.0f, sy = 0.0f;
         RR_V3 point;
@@ -140,12 +167,12 @@ RR_AIM_PICK rr_aim_pick(const RR_PLAYER* players, int count, const RR_CAMERA* ca
             int use_bone = locked_bone;
             int randomized = 0;
             if (config->aim_bone_random && p->full_rig) {
-                use_bone = aim_random_bone(p, group, locked_bone, (unsigned)timeGetTime(),
+                use_bone = aim_random_bone(p, tgroup, locked_bone, (unsigned)timeGetTime(),
                                            config->aim_bone_interval, 0);
                 randomized = use_bone >= 0;
             }
             if (use_bone >= 0 && use_bone < p->nbones &&
-                (!p->full_rig || rr_aim_bone_in_group(group, use_bone))) {
+                (!p->full_rig || rr_aim_bone_in_group(tgroup, use_bone))) {
                 RR_V3 fixed;
                 int valid = 0;
                 if (randomized) {
@@ -153,15 +180,15 @@ RR_AIM_PICK rr_aim_pick(const RR_PLAYER* players, int count, const RR_CAMERA* ca
                      * off the body, walk the group before falling back to the
                      * normal nearest-joint search below. */
                     for (int attempt = 0; attempt < RR_CHAM_BONES; ++attempt) {
-                        if (aim_bone_point(p, group, use_bone, camera, width, height,
+                        if (aim_bone_point(p, tgroup, use_bone, camera, width, height,
                                            &fixed, target_clear)) { valid = 1; break; }
                         int previous = use_bone;
-                        use_bone = aim_random_bone(p, group, use_bone,
+                        use_bone = aim_random_bone(p, tgroup, use_bone,
                                                    (unsigned)timeGetTime(),
                                                    config->aim_bone_interval, 1);
                         if (use_bone < 0 || use_bone == previous) break;
                     }
-                } else if (group == RR_AIM_HEAD) {
+                } else if (tgroup == RR_AIM_HEAD) {
                     valid = head_aim_point(p, &fixed);
                 } else {
                     fixed = (RR_V3){ p->bone[use_bone][0], p->bone[use_bone][1],
@@ -184,10 +211,10 @@ RR_AIM_PICK rr_aim_pick(const RR_PLAYER* players, int count, const RR_CAMERA* ca
             /* Acquire a random joint in the group instead of always the one
              * nearest the crosshair. The choice holds for the interval, so a
              * fresh lock does not hop joints every frame. */
-            int pick_bone = aim_random_bone(p, group, -1, (unsigned)timeGetTime(),
+            int pick_bone = aim_random_bone(p, tgroup, -1, (unsigned)timeGetTime(),
                                             config->aim_bone_interval, 0);
             if (pick_bone >= 0 &&
-                aim_bone_point(p, group, pick_bone, camera, width, height,
+                aim_bone_point(p, tgroup, pick_bone, camera, width, height,
                                &point, target_clear) &&
                 game_w2s(camera, &point, width, height, &sx, &sy)) {
                 bone = pick_bone;
@@ -195,19 +222,19 @@ RR_AIM_PICK rr_aim_pick(const RR_PLAYER* players, int count, const RR_CAMERA* ca
             }
         }
         if (!have) {
-            if (!aim_visible_point_bone(p, group, camera, width, height, &point, &bone, NULL) ||
+            if (!aim_visible_point_bone(p, tgroup, camera, width, height, &point, &bone, NULL) ||
                 !game_w2s(camera, &point, width, height, &sx, &sy)) continue;
             /* Keep acquisition outside the FOV cheap. If the nearest member is
              * blocked, search the same area for another visible joint. */
             if (target_clear && !target_clear(camera->pos,point)) {
-                if (!aim_visible_point_bone(p, group, camera, width, height, &point, &bone, target_clear) ||
+                if (!aim_visible_point_bone(p, tgroup, camera, width, height, &point, &bone, target_clear) ||
                     !game_w2s(camera,&point,width,height,&sx,&sy)) continue;
             }
         }
         float dx = sx - cx, dy = sy - cy;
         float d2 = dx*dx + dy*dy;
         if (!isfinite(d2) || d2 > limit) continue;
-        float priority = config->aa_closest_first ? p->dist : d2;
+        float priority = config->aim_nearest_target ? p->dist : d2;
         if (priority < best_priority || (priority == best_priority && d2 < best_d2)) {
             best = (RR_AIM_PICK){p, point, dx, dy, bone};
             best_priority = priority;
@@ -865,18 +892,21 @@ static int head_aim_point(const RR_PLAYER* p, RR_V3* out) {
         *out = group_point(p, RR_AIM_HEAD);
         return isfinite(out->x) && isfinite(out->y) && isfinite(out->z);
     }
-    /* A seated occupant can arrive without a resolved rig. The snapshot still
-     * publishes a head estimate 1.45 m above the seat, which is the only aim
-     * point available in that case. */
-    if (p->inveh) {
+    /* A body can arrive without a resolved rig: a seated occupant, or an
+     * on-foot character whose mesh pose failed the distance gate. The snapshot
+     * publishes a head estimate for both (1.45 m seated, 1.75 m standing,
+     * 1.05 m crouched). Use it when it is consistent with the replicated
+     * position; otherwise fall back to the pose estimate from the origin. */
+    {
         RR_V3 point = p->head;
         float dx=point.x-p->pos.x, dy=point.y-p->pos.y, dz=point.z-p->pos.z;
         if (isfinite(dx+dy+dz) && dx*dx+dy*dy+dz*dz <= aim_point_tolerance2(p)) {
             *out = point;
             return 1;
         }
+        *out = group_point(p, RR_AIM_HEAD);
+        return isfinite(out->x) && isfinite(out->y) && isfinite(out->z);
     }
-    return 0;
 }
 
 static int limb_point(const RR_PLAYER* p, int group, const RR_CAMERA* cam, int width, int height,
@@ -940,7 +970,10 @@ static int aim_visible_point_bone(const RR_PLAYER* p, int group, const RR_CAMERA
     if (group < 0 || group >= RR_AIM_GROUP_COUNT) group = RR_AIM_HEAD;
     if (p->full_rig)
         return full_rig_point(p, group, cam, width, height, out, clear, bone);
-    if (bone && group < RR_AIM_GROUP_COUNT) {
+    /* Only the four coarse groups have a stored joint index. CLOSEST and the
+     * renderer groups resolve their point through rr_aim_visible_point; reading
+     * bone_group past index 3 would pick up an unrelated field. */
+    if (bone && group >= 0 && group < 4) {
         int b = p->bone_group[group];
         if (p->nbones > 0 && b >= 0 && b < p->nbones) *bone = b;
     }
@@ -1327,8 +1360,14 @@ static void aim_send_move(int dx, int dy) {
     if (clipped) ClipCursor(had_clip ? &old_clip : NULL);
 }
 
+/* The trigger demands a certified clear ray: an unresolved query cannot
+ * certify a shot. Steering uses the fail-open variant below. */
 static int aim_clear_path(RR_V3 start, RR_V3 end) {
     return rr_los_check(start, end) == RR_LOS_CLEAR;
+}
+
+static int aim_clear_path_soft(RR_V3 start, RR_V3 end) {
+    return rr_los_check(start, end) != RR_LOS_BLOCKED;
 }
 
 /* The internal host has no LOS worker; this callback keeps the trigger's
@@ -1414,37 +1453,416 @@ int rr_trigger_ready(RR_TRIGGER_STATE* state, uint64_t addr, int32_t id,
     return 1;
 }
 
-/* Nospread closes the client cone by zeroing the two spread carriers the
- * snapshot reader resolved. It is a write, so it only runs when enabled. */
-static int aim_nospread_apply(const RR_PLAYER* players, int count) {
-    static const float zero = 0.0f;
-    static const float zero3[3] = { 0.0f, 0.0f, 0.0f };
-    int wrote = 0;
-    for (int i = 0; i < count; ++i) {
-        const RR_PLAYER* p = &players[i];
-        if (!p->local || p->dead) continue;
-        if (p->spread_addr && p->has_spread_data && p->spread_value != 0.0f &&
-            rr_write(p->spread_addr, &zero, sizeof zero)) ++wrote;
-        if (p->fake_spread_addr && p->has_fake_spread_data &&
-            (p->spread_move != 0.0f || p->spread_air != 0.0f ||
-             (!p->spread_addr && p->spread_value != 0.0f)) &&
-            rr_write(p->fake_spread_addr, zero3, sizeof zero3)) ++wrote;
+/* ---- silent aim ---------------------------------------------------------
+ * The frame thread publishes one locked target and the two points a shot may
+ * use. The shot hook reads that pair under a seqlock and bends the outgoing
+ * direction; the camera and the mouse are never touched, so this path can run
+ * beside the visible aim without the two fighting over the view.
+ *
+ * The head/chest choice is made inside rr_silent_direction, once per shot.
+ * Doing it here would resample every frame and turn a 90% setting into a
+ * per-frame bias that still averages 90% but streaks between the two points. */
+typedef struct {
+    int      armed;
+    uint64_t addr;
+    int32_t  id;
+    int      have_head, have_body, pct, in_fov;
+    RR_V3    origin, head, body;
+    DWORD    at;
+} SILENT_SNAP;
+
+static volatile LONG g_silent_seq;
+static volatile LONG g_silent_armed;
+static volatile LONG g_silent_have_head;
+static volatile LONG g_silent_have_body;
+static volatile LONG g_silent_pct;
+static volatile LONG g_silent_in_fov;
+static volatile LONG g_silent_at;
+static uint64_t g_silent_addr;
+static int32_t g_silent_id;
+static RR_V3 g_silent_origin, g_silent_head, g_silent_body;
+static volatile LONG g_silent_shots;
+static volatile LONG g_silent_head_shots;
+static volatile LONG g_silent_body_shots;
+static volatile LONG g_silent_fallbacks;
+static volatile LONG g_silent_rng;
+/* Server path: every shot tick gets its own draw, so the input snapshot can
+ * choose a different point than the local prediction. Both remain a 90/10
+ * split; the server record is the one that decides damage. */
+static volatile LONG g_silent_input_shots;
+static volatile LONG g_silent_input_head_shots;
+static volatile LONG g_silent_input_body_shots;
+static volatile LONG g_silent_input_fallbacks;
+static volatile LONG g_silent_auto_shots;
+
+static uint64_t g_silent_lock_addr;
+static int32_t g_silent_lock_id;
+static DWORD g_silent_lock_at;
+static DWORD g_silent_miss_at;
+/* Auto fire keeps its rate across target switches; only a released key or a
+ * disabled mode resets it, so a flickering target cannot outrun the interval. */
+static DWORD g_silent_fire_at;
+static uint64_t g_silent_fire_addr;
+static int32_t g_silent_fire_id;
+
+/* Single writer (the frame thread); readers are shot calls on the game
+ * thread. The odd/even sequence makes a torn head/chest pair impossible
+ * without a lock the shot path would have to take. */
+static void silent_publish(int armed, const RR_PLAYER* p, RR_V3 origin,
+                           const RR_V3* head, int have_head,
+                           const RR_V3* body, int have_body,
+                           int pct, int in_fov, DWORD now) {
+    InterlockedIncrement(&g_silent_seq);
+    g_silent_armed = armed;
+    g_silent_addr = p ? p->addr : 0;
+    g_silent_id = p ? p->id : 0;
+    g_silent_have_head = have_head;
+    g_silent_have_body = have_body;
+    g_silent_origin = origin;
+    g_silent_head = head ? *head : (RR_V3){0.0f, 0.0f, 0.0f};
+    g_silent_body = body ? *body : (RR_V3){0.0f, 0.0f, 0.0f};
+    g_silent_pct = pct;
+    g_silent_in_fov = in_fov;
+    g_silent_at = (LONG)now;
+    InterlockedIncrement(&g_silent_seq);
+}
+
+static void aim_silent_reset(void) {
+    g_silent_lock_addr = 0;
+    g_silent_lock_id = 0;
+    g_silent_lock_at = 0;
+    g_silent_miss_at = 0;
+    if (!g_silent_armed && !g_silent_at) return;
+    silent_publish(0, NULL, (RR_V3){0.0f, 0.0f, 0.0f},
+                   NULL, 0, NULL, 0, 0, 0, 0);
+}
+
+static int silent_snapshot(SILENT_SNAP* s) {
+    if (!s) return 0;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        LONG before = g_silent_seq;
+        if (before & 1) continue;
+        MemoryBarrier();
+        s->armed = g_silent_armed;
+        s->addr = g_silent_addr;
+        s->id = g_silent_id;
+        s->have_head = g_silent_have_head;
+        s->have_body = g_silent_have_body;
+        s->in_fov = g_silent_in_fov;
+        s->origin = g_silent_origin;
+        s->head = g_silent_head;
+        s->body = g_silent_body;
+        s->pct = g_silent_pct;
+        s->at = (DWORD)g_silent_at;
+        MemoryBarrier();
+        if (g_silent_seq == before) return 1;
     }
-    g_nospread_writes = wrote;
-    return wrote;
+    return 0;
+}
+
+/* One bounded draw per shot. Mixing the tick, the target identity and a
+ * counter keeps the split unbiased between two shots in the same tick while
+ * staying deterministic enough to reproduce from the log. */
+static uint32_t silent_shot_rand(uint64_t addr, int32_t id) {
+    uint32_t x = (uint32_t)InterlockedIncrement(&g_silent_rng) * 2654435761u;
+    x ^= (uint32_t)timeGetTime() * 2246822519u;
+    x ^= (uint32_t)(addr ^ (addr >> 32)) * 3266489917u;
+    x ^= (uint32_t)id * 668265263u;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+/* Resolve the per-shot head/body choice. A missing point falls back to the
+ * other one and reports it, so a blocked head still produces a chest shot
+ * instead of dropping the redirect. */
+static int silent_choose(const SILENT_SNAP* s, const RR_V3** point, int* use_head,
+                         int* fell_back) {
+    if (use_head) *use_head = 0;
+    if (fell_back) *fell_back = 0;
+    if (!s || !point || !s->armed) return 0;
+    int pct = s->pct;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    const int want_head = (int)(silent_shot_rand(s->addr, s->id) % 100u) < pct;
+    int head;
+    if (s->have_head && s->have_body) {
+        head = want_head;
+    } else if (s->have_head) {
+        head = 1;
+        if (!want_head && fell_back) *fell_back = 1;
+    } else if (s->have_body) {
+        head = 0;
+        if (want_head && fell_back) *fell_back = 1;
+    } else {
+        return 0;
+    }
+    *point = head ? &s->head : &s->body;
+    if (use_head) *use_head = head;
+    return 1;
+}
+
+/* yaw/pitch follow the same convention as the camera hook: the game's look
+ * direction is (sin yaw cos pitch, -sin pitch, cos yaw cos pitch). */
+static int silent_angles(const SILENT_SNAP* s, const RR_V3* point,
+                         float* yaw, float* pitch) {
+    if (!s || !point || !yaw || !pitch) return 0;
+    const float dx = point->x - s->origin.x;
+    const float dy = point->y - s->origin.y;
+    const float dz = point->z - s->origin.z;
+    const float horizontal = hypotf(dx, dz);
+    if (!isfinite(dx) || !isfinite(dy) || !isfinite(dz) ||
+        !(horizontal > 0.001f)) return 0;
+    const float y = atan2f(dx, dz);
+    const float p = -atan2f(dy, horizontal);
+    if (!isfinite(y) || !isfinite(p)) return 0;
+    *yaw = y;
+    *pitch = p;
+    return 1;
+}
+
+/* Silent aim shares the visible aim's hold key, FOV and range. aim_key is
+ * clamped to 1..254, so the redirect is active only while that key is down;
+ * a shot fired without it stays on the real view. */
+static int silent_key_held(const BR_Config* config) {
+    return config && config->aim_key > 0 &&
+           (GetAsyncKeyState(config->aim_key) & 0x8000) != 0;
+}
+
+int rr_silent_direction(const float origin[3], float dir[3]) {
+    if (!origin || !dir) return 0;
+    BR_Config* config = br_get();
+    SILENT_SNAP s;
+    if (!config || !config->silent_aim || !silent_key_held(config) ||
+        !silent_snapshot(&s) || !s.armed) return 0;
+    if ((DWORD)(timeGetTime() - s.at) > 300u) return 0;
+
+    const RR_V3* point;
+    int use_head, fell_back;
+    if (!silent_choose(&s, &point, &use_head, &fell_back)) return 0;
+
+    const float dx = point->x - origin[0];
+    const float dy = point->y - origin[1];
+    const float dz = point->z - origin[2];
+    const float len2 = dx*dx + dy*dy + dz*dz;
+    if (!isfinite(len2) || len2 < 0.01f) return 0;
+    const float inv = 1.0f / sqrtf(len2);
+    const float out[3] = { dx * inv, dy * inv, dz * inv };
+    if (!isfinite(out[0]) || !isfinite(out[1]) || !isfinite(out[2])) return 0;
+    memcpy(dir, out, sizeof out);
+
+    InterlockedIncrement(&g_silent_shots);
+    InterlockedIncrement(use_head ? &g_silent_head_shots : &g_silent_body_shots);
+    if (fell_back) InterlockedIncrement(&g_silent_fallbacks);
+    return 1;
+}
+
+/* BattleInputData field layout for this build: IsLookDirectionInput 0x14,
+ * Lx/Ly 0x18/0x1C, IsShotInput 0x2C, ShotLookOffset 0x38. Only a shot tick
+ * is rewritten; every other input snapshot keeps the real view. */
+int rr_silent_patch_snapshot(void* data) {
+    unsigned char* p = (unsigned char*)data;
+    if (!p || !p[0x2C]) return 0;
+    BR_Config* config = br_get();
+    if (!config || !config->silent_aim) return 0;
+    /* The worker can be one frame behind a key release; refusing here closes
+     * that window so a shot after release is not redirected. */
+    if (!silent_key_held(config)) return 0;
+
+    SILENT_SNAP s;
+    if (!silent_snapshot(&s) || !s.armed) return 0;
+    if ((DWORD)(timeGetTime() - s.at) > 300u) return 0;
+
+    const RR_V3* point;
+    int use_head, fell_back;
+    if (!silent_choose(&s, &point, &use_head, &fell_back)) return 0;
+
+    float yaw, pitch;
+    if (!silent_angles(&s, point, &yaw, &pitch)) return 0;
+    memcpy(p + 0x18, &yaw, sizeof yaw);
+    memcpy(p + 0x1C, &pitch, sizeof pitch);
+    p[0x14] = 1;                            /* IsLookDirectionInput */
+    const int zero = 0;
+    memcpy(p + 0x38, &zero, sizeof zero);   /* ShotLookOffset */
+
+    InterlockedIncrement(&g_silent_input_shots);
+    InterlockedIncrement(use_head ? &g_silent_input_head_shots
+                                  : &g_silent_input_body_shots);
+    if (fell_back) InterlockedIncrement(&g_silent_input_fallbacks);
+    return 1;
+}
+
+void rr_silent_frame_stats(RR_SILENT_FRAME* out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    SILENT_SNAP s;
+    if (!silent_snapshot(&s)) return;
+    out->armed = s.armed;
+    out->addr = s.addr;
+    out->id = s.id;
+    out->have_head = s.have_head;
+    out->have_body = s.have_body;
+    out->head_pct = s.pct;
+    out->in_fov = s.in_fov;
+    out->head = s.head;
+    out->body = s.body;
+    out->age_ms = s.armed ? (unsigned)(DWORD)(timeGetTime() - s.at) : 0u;
+    out->shots = (unsigned)g_silent_shots;
+    out->head_shots = (unsigned)g_silent_head_shots;
+    out->body_shots = (unsigned)g_silent_body_shots;
+    out->fallbacks = (unsigned)g_silent_fallbacks;
+    out->input_shots = (unsigned)g_silent_input_shots;
+    out->input_head_shots = (unsigned)g_silent_input_head_shots;
+    out->input_body_shots = (unsigned)g_silent_input_body_shots;
+    out->input_fallbacks = (unsigned)g_silent_input_fallbacks;
+    out->auto_shots = (unsigned)g_silent_auto_shots;
+    BR_Config* config = br_get();
+    out->key_held = silent_key_held(config);
+}
+
+/* The redirect itself follows a locked target slightly outside the ring, but
+ * an automatic shot has no user aim to justify that. Fire only while the
+ * point the user can see is inside the shared Aimbot FOV. */
+static int silent_point_in_fov(const RR_CAMERA* camera, const RR_V3* point,
+                               int width, int height, int fov) {
+    if (!camera || !point || width < 16 || height < 16) return 0;
+    float sx = 0.0f, sy = 0.0f;
+    if (!game_w2s(camera, point, width, height, &sx, &sy)) return 0;
+    const float dx = sx - width * 0.5f;
+    const float dy = sy - height * 0.5f;
+    const float radius = (float)(fov > 0 ? fov : 150);
+    return isfinite(dx) && isfinite(dy) && dx*dx + dy*dy <= radius*radius;
+}
+
+/* Synthetic left click for the hold key. The shot is still redirected by the
+ * input-snapshot relay; this only starts the game's own fire path at the
+ * configured interval. Key none or a zero interval disables it. */
+static void aim_silent_fire(BR_Config* config, int armed, const RR_V3* point,
+                            DWORD now) {
+    if (!config || !armed || !point) return;
+    if (config->silent_fire_ms <= 0) {
+        g_silent_fire_at = 0;
+        return;
+    }
+    if (!silent_key_held(config)) {
+        g_silent_fire_at = 0;
+        return;
+    }
+    /* The user is already firing: the redirect still bends that shot, and a
+     * second synthetic button-down would only race the real one. */
+    if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) return;
+    const DWORD interval = (DWORD)config->silent_fire_ms;
+    if (g_silent_fire_at && (DWORD)(now - g_silent_fire_at) < interval) return;
+    if (!rr_gate_foreground()) return;
+    INPUT click[2] = {0};
+    click[0].type = click[1].type = INPUT_MOUSE;
+    click[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    click[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    /* A partial insertion must not leave the synthetic left button held. */
+    if (SendInput(2, click, sizeof(INPUT)) == 1) SendInput(1, &click[1], sizeof(INPUT));
+    g_silent_fire_at = now;
+    InterlockedIncrement(&g_silent_auto_shots);
+}
+
+/* Runs whenever silent aim is on, even if visible aim is off. The shot path
+ * still requires the shared Aimbot hold key, so merely enabling the switch does
+ * not arm either the redirect or the automatic fire. It picks by the head so a
+ * target remains selectable when the configured bone group is a limb, then
+ * resolves both shot points with the same line-of-sight rule the aim uses. */
+static void aim_silent_update(const RR_PLAYER* players, int count, const RR_CAMERA* camera,
+                              int width, int height) {
+    BR_Config* config = br_get();
+    if (!config || !config->silent_aim || !players || count <= 0 || !camera ||
+        !camera->valid || width < 16 || height < 16) {
+        aim_silent_reset();
+        return;
+    }
+    if (count > RR_MAX_PLAYERS) count = RR_MAX_PLAYERS;
+
+    for (int i = 0; i < count; ++i) {
+        if (players[i].valid && players[i].local &&
+            (players[i].dead || players[i].health == 0)) {
+            aim_silent_reset();
+            return;
+        }
+    }
+
+    DWORD now = timeGetTime();
+    int fresh = g_silent_lock_addr && (DWORD)(now - g_silent_lock_at) < 500u;
+    BR_Config pick_cfg = *config;
+    pick_cfg.aa_bone = RR_AIM_HEAD;
+    pick_cfg.aim_nearest_body = 0;
+    /* Shared with visible aim: the Aimbot tab owns the acquisition ring and
+     * the range, so changing them there retunes both paths at once. */
+    pick_cfg.aim_fov = config->aim_fov;
+    pick_cfg.aa_dist = config->aa_dist;
+    /* Head acquisition only: the silent picker must not consume the visible
+     * aim's random-joint timer while that aim is idle or steering. */
+    pick_cfg.aim_bone_random = 0;
+
+    RR_AIM_PICK pick = rr_aim_pick(players, count, camera, width, height, &pick_cfg,
+                                   fresh ? g_silent_lock_addr : 0,
+                                   fresh ? g_silent_lock_id : 0, -1, NULL);
+    if (!pick.player && fresh) {
+        if (!g_silent_miss_at) g_silent_miss_at = now;
+        if ((DWORD)(now - g_silent_miss_at) >= 120u)
+            pick = rr_aim_pick(players, count, camera, width, height, &pick_cfg,
+                               0, 0, -1, NULL);
+    }
+    if (!pick.player) {
+        aim_silent_reset();
+        return;
+    }
+
+    g_silent_lock_addr = pick.player->addr;
+    g_silent_lock_id = pick.player->id;
+    g_silent_lock_at = now;
+    g_silent_miss_at = 0;
+
+    /* A seated body sits inside its own vehicle, so only static geometry may
+     * reject that ray. An unresolved trace fails open, matching steering: a
+     * missed query is not a measured wall. */
+    int require_clear = rr_los_available() && config->aa_los_on;
+    int (*clear_fn)(RR_V3, RR_V3) = NULL;
+    if (require_clear)
+        clear_fn = pick.player->inveh ? aim_clear_static_path_soft : aim_clear_path_soft;
+
+    RR_V3 head = {0.0f, 0.0f, 0.0f};
+    RR_V3 body = {0.0f, 0.0f, 0.0f};
+    int have_head = rr_aim_visible_point(pick.player, RR_AIM_HEAD, camera, width, height,
+                                         &head, clear_fn);
+    int have_body = rr_aim_visible_point(pick.player, RR_AIM_CHEST, camera, width, height,
+                                         &body, clear_fn);
+    if (!have_head && !have_body) {
+        aim_silent_reset();
+        return;
+    }
+
+    const RR_V3* fire_point = NULL;
+    if (have_head && silent_point_in_fov(camera, &head, width, height, config->aim_fov))
+        fire_point = &head;
+    else if (have_body && silent_point_in_fov(camera, &body, width, height, config->aim_fov))
+        fire_point = &body;
+
+    silent_publish(1, pick.player, camera->pos, &head, have_head, &body, have_body,
+                   config->silent_head, fire_point != NULL, now);
+    aim_silent_fire(config, 1, fire_point, now);
 }
 
 void rr_aim_update(const RR_PLAYER* players, int count, const RR_CAMERA* camera,
                    int width, int height) {
     InterlockedExchange(&g_aim_active, 0);
     memset(&g_frame, 0, sizeof(g_frame));
-    g_nospread_writes = 0;
     BR_Config* config = br_get();
     if (!config || !players || count <= 0 || !camera || !camera->valid ||
         width < 16 || height < 16 || config->menu_open) {
         aim_steer_reset();
         memset(&g_trigger_state, 0, sizeof(g_trigger_state));
         aim_lock_reset();
+        aim_silent_reset();
         game_cam_clear();
         g_input_at = 0;
         return;
@@ -1475,6 +1893,7 @@ void rr_aim_update(const RR_PLAYER* players, int count, const RR_CAMERA* camera,
         aim_steer_reset();
         memset(&g_trigger_state, 0, sizeof(g_trigger_state));
         aim_lock_reset();
+        aim_silent_reset();
         game_cam_clear();
         g_input_at = 0;
         return;
@@ -1486,33 +1905,29 @@ void rr_aim_update(const RR_PLAYER* players, int count, const RR_CAMERA* camera,
         aim_steer_reset();
         memset(&g_trigger_state, 0, sizeof(g_trigger_state));
         aim_lock_reset();
+        aim_silent_reset();
         game_cam_clear();
         g_input_at = 0;
         return;
     }
 
+    /* Silent aim is independent of the aim key, so it is refreshed before the
+     * visible-aim branch and keeps its target while that branch is idle. */
+    aim_silent_update(players, count, camera, width, height);
+
     unsigned elapsed = g_input_at ? now - g_input_at : 16;
     g_input_at = now;
     int held = (GetAsyncKeyState(config->aim_key) & 0x8000) != 0;
     int firing = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-    int legit = config->aim_legit && !config->rage;
+    int legit = config->aim_legit;
     /* Only enforce the filter when the host can answer; a host without the
      * collision worker reports unavailable, so an UNKNOWN result cannot make
      * the aim dead. */
     int require_clear = rr_los_available() && (config->aa_los_on || legit);
 
-    /* Nospread is a write, and the server can see the carrier change. Only
-     * touch it while a shot is in flight (plus a short tail), instead of
-     * rewriting the carriers on every idle frame for the whole session. */
-    static DWORD g_nospread_fire_at;
-    if (firing) g_nospread_fire_at = now;
-    if (config->nospread &&
-        (firing || (g_nospread_fire_at &&
-                    now - g_nospread_fire_at < AIM_NOSPREAD_TAIL_MS)))
-        aim_nospread_apply(players, count);
-
-    if (g_lock_group != config->aa_bone) aim_lock_reset();
-    g_lock_group = config->aa_bone;
+    const int group = aim_config_group(config);
+    if (g_lock_group != group) aim_lock_reset();
+    g_lock_group = group;
 
     if (config->aim_enabled && held) {
         const int fresh = g_lock_addr && (now - g_lock_at) < 500;
@@ -1520,7 +1935,7 @@ void rr_aim_update(const RR_PLAYER* players, int count, const RR_CAMERA* camera,
                                       fresh ? g_lock_addr : 0,
                                       fresh ? g_lock_id : 0,
                                       fresh ? g_lock_bone : -1,
-                                      require_clear ? aim_clear_path : NULL);
+                                      require_clear ? aim_clear_path_soft : NULL);
 
         /* Do not swap to a different body on a single blocked frame. Give the
          * locked target a short grace period before acquiring someone else. */
@@ -1529,7 +1944,7 @@ void rr_aim_update(const RR_PLAYER* players, int count, const RR_CAMERA* camera,
             if (now - g_lock_miss_at >= (legit ? AIM_LEGIT_GRACE_MS : 150u))
                 pick = rr_aim_pick(players, count, camera, width, height, config,
                                    0, 0, -1,
-                                   require_clear ? aim_clear_path : NULL);
+                                   require_clear ? aim_clear_path_soft : NULL);
         }
 
         /* Legit mode: track a newly acquired target but do not steer it for
@@ -1555,7 +1970,7 @@ void rr_aim_update(const RR_PLAYER* players, int count, const RR_CAMERA* camera,
             g_lock_addr = pick.player->addr;
             g_lock_id = pick.player->id;
             g_lock_bone = pick.bone;
-            g_lock_group = config->aa_bone;
+            g_lock_group = group;
             g_lock_at = now;
             g_lock_miss_at = 0;
 
@@ -1595,13 +2010,13 @@ void rr_aim_update(const RR_PLAYER* players, int count, const RR_CAMERA* camera,
                 float cdx = pick.dx, cdy = pick.dy;
                 if (!aim_predict(&pick, camera, &cam_steer, cam_response, elapsed,
                                  width, height, &cam_point, &cdx, &cdy) ||
-                    (require_clear && !aim_clear_path(camera->pos, cam_point)))
+                    (require_clear && !aim_clear_path_soft(camera->pos, cam_point)))
                     cam_point = pick.point;
                 if (config->aim_humanize) {
                     RR_V3 human_point;
                     if (aim_humanize_point(camera, cam_point, human_x, human_y,
                                            &human_point) &&
-                        (!require_clear || aim_clear_path(camera->pos, human_point)))
+                        (!require_clear || aim_clear_path_soft(camera->pos, human_point)))
                         cam_point = human_point;
                 }
                 camera_engaged = game_cam_track(camera, pick.player->addr, cam_point,
@@ -1660,7 +2075,7 @@ void rr_aim_update(const RR_PLAYER* players, int count, const RR_CAMERA* camera,
                 float aim_dx = pick.dx, aim_dy = pick.dy;
                 if (!aim_predict(&pick, camera, &g_input_steer, config->aim_smooth,
                                  elapsed, width, height, &aim_point, &aim_dx, &aim_dy) ||
-                    (require_clear && !aim_clear_path(camera->pos, aim_point))) {
+                    (require_clear && !aim_clear_path_soft(camera->pos, aim_point))) {
                     /* No usable lead, or the lead crosses cover: keep the visible
                      * joint instead of steering into a wall. */
                     aim_point = pick.point;
@@ -1673,7 +2088,7 @@ void rr_aim_update(const RR_PLAYER* players, int count, const RR_CAMERA* camera,
                     if (ref_scale > 0.0f &&
                         aim_humanize_point(camera, aim_point, human_x, human_y,
                                            &human_point) &&
-                        (!require_clear || aim_clear_path(camera->pos, human_point))) {
+                        (!require_clear || aim_clear_path_soft(camera->pos, human_point))) {
                         aim_dx += human_x / ref_scale;
                         aim_dy += human_y / ref_scale;
                     }

@@ -30,8 +30,9 @@ echo [3/6] assemble callout stub
 ml64 /nologo /c /Cx /Focallout.obj callout.asm || goto fail
 
 echo [4/6] link
-link /nologo /SUBSYSTEM:NATIVE /MACHINE:X64 /ENTRY:DriverEntry ^
-     /NODEFAULTLIB /RELEASE /FIXED:NO /OPT:ICF ^
+link /nologo /DRIVER /SUBSYSTEM:NATIVE /MACHINE:X64 /ENTRY:DriverEntry ^
+     /NODEFAULTLIB /ALIGN:0x1000 /FIXED:NO /BASE:0x140500000 /OPT:NOREF /OPT:NOICF ^
+     /INCLUDE:__ImageBase ^
      /OUT:%OUT% rr_exec.obj callout.obj ntoskrnl.lib || goto fail
 
 echo [5/6] resolve gadgets for mapper

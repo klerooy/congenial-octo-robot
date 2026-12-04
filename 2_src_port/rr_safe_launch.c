@@ -6,10 +6,10 @@
  * process before the game's entry point runs, so no anti-cheat-protected handle
  * is needed and no WmPort device is opened at any point.
  *
- * The mapper still creates one short-lived thread through ntdll to run the
- * payload entry point; it is created before the game thread starts. There is no
- * CreateRemoteThread call, no module-list entry and no file placed in the game
- * folder.
+ * The mapper runs the entry point on an existing target thread through
+ * QueueUserAPC when one is alertable, and only falls back to a short-lived
+ * ntdll thread if none is. There is no CreateRemoteThread call, no module-list
+ * entry and no file placed in the game folder.
  *
  * Log: C:\Users\Public\rr_safe.log
  *

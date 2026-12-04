@@ -1,4 +1,4 @@
-﻿/* rr_int.cpp - in-process payload for ROB RUN.
+/* rr_int.cpp - in-process payload for ROB RUN.
  *
  * Loaded by the import-table trampoline (rr_map.c). Once inside, the module
  * reads the game through the same reader layer the external overlay uses
@@ -13,23 +13,25 @@
  * Interaction: F1 opens the in-process menu (rows: ESP, boxes, names, skeleton,
  * health, distance, range, aim, aim key, visible only, FOV, smoothing, bone,
  * aim range, humanize, humanize strength/speed, random bones, bone interval,
- * trigger, trigger key, recoil, radar, radar range, radar loot, loot markers,
+ * nearest target, nearest body part, trigger, trigger key, radar, radar range,
+ * radar loot, loot markers,
  * cash nodes, containers, doors, dropped loot, vehicle loot, prices, auto loot,
  * loot range, interact key). The menu is drawn by this module on the game's
  * own swapchain, so nothing external has to run. Insert (45) is the master
  * switch for the whole overlay.
  *
- * Configuration: C:\Users\Public\rr_int.ini, written on every menu change and
- * read once at load.
+ * Configuration: %LOCALAPPDATA%\RobRun\rr_int.ini, written on every menu change
+ * and read once at load.
  *   esp=1 names=1 boxes=1 distance=1 health=1 skeleton=1 max_dist=60000
  *   aim=1 aim_key=6 aim_fov=150 aim_smooth=30 aim_bone=2 aim_dist=150
- *   trigger=0 trigger_key=0 trigger_delay=80 norecoil=0
+ *   aim_nearest_target=0 aim_nearest_body=0
+ *   trigger=0 trigger_key=0 trigger_delay=80
  *   radar=1 radar_range=120 radar_loot=1
  *   loot=1 loot_nodes=1 containers=1 doors=0 dropped=1 vehicle_loot=1 prices=1
  *   autoloot=1 autoloot_range=12 autoloot_key=69
  *   insert_key=45 menu_key=112
  *
- * Log: C:\Users\Public\rr_int.log
+ * Log: %LOCALAPPDATA%\RobRun\rr_int.log
  */
 #include <windows.h>
 #include <stdio.h>
@@ -52,10 +54,38 @@
 #include "rr_esp_style.h"
 #include "menu_bridge.h"
 #include "rr_input_gate.h"
-#include "rr_antiaim.h"
 
-#define RR_INT_LOG   "C:\\Users\\Public\\rr_int.log"
-#define RR_INT_INI   "C:\\Users\\Public\\rr_int.ini"
+#define RR_INT_LOG_NAME "rr_int.log"
+#define RR_INT_INI_NAME "rr_int.ini"
+
+/* Artifacts live under %LOCALAPPDATA%\RobRun. C:\Users\Public is readable by
+ * every process on the box, and a file named rr_int.log in it names the tool.
+ * Built with Win32 only: raw_mark runs before the CRT has per-thread data, so
+ * getenv and _snprintf_s are not available there. */
+static void artifact_path(const char* name, char* out, size_t n) {
+    char base[512];
+    size_t i = 0, j;
+    DWORD len = GetEnvironmentVariableA("LOCALAPPDATA", base, (DWORD)sizeof base);
+    if (!len || len >= sizeof base)
+        len = GetEnvironmentVariableA("TEMP", base, (DWORD)sizeof base);
+    if (len && len < sizeof base) {
+        char dir[512];
+        for (j = 0; base[j] && i + 1 < sizeof dir; ++j) dir[i++] = base[j];
+        {
+            const char* tail = "\\RobRun";
+            for (j = 0; tail[j] && i + 1 < sizeof dir; ++j) dir[i++] = tail[j];
+        }
+        dir[i] = 0;
+        CreateDirectoryA(dir, NULL);
+        i = 0;
+        for (j = 0; dir[j] && i + 1 < n; ++j) out[i++] = dir[j];
+        if (i + 1 < n) out[i++] = '\\';
+    } else {
+        i = 0;
+    }
+    for (j = 0; name[j] && i + 1 < n; ++j) out[i++] = name[j];
+    out[i] = 0;
+}
 
 /* ---- logging ------------------------------------------------------------- */
 
@@ -63,12 +93,18 @@ static CRITICAL_SECTION g_log_cs;
 static int g_log_ready = 0;
 
 static HINSTANCE g_hinst;
+/* SizeOfImage, read once from the header page while it is still intact. The
+ * mapper removes that page after DllMain, so this is the only record of the
+ * image's span and the sweep needs it to leave its own globals alone once the
+ * image is split into separately protected regions. */
+static unsigned long long g_self_span;
 
 static void ilog(const char* fmt, ...) {
     FILE* f;
     va_list ap;
     SYSTEMTIME st;
     char line[1024];
+    char path[512];
     int n;
 
     if (!g_log_ready) return;
@@ -82,7 +118,8 @@ static void ilog(const char* fmt, ...) {
         va_end(ap);
     }
     EnterCriticalSection(&g_log_cs);
-    f = fopen(RR_INT_LOG, "a");
+    artifact_path(RR_INT_LOG_NAME, path, sizeof path);
+    f = fopen(path, "a");
     if (f) {
         fputs(line, f);
         fputc('\n', f);
@@ -102,11 +139,6 @@ typedef struct {
     int fov_circle;    /* aim ring: drawn here and mapped to aa_show_fov */
     int insert_key, menu_key;
     int max_dist;      /* centimetres, as the overlay menu stores them */
-    /* rage is a preset the aim worker applies to a copy of the shared settings:
-     * instant snap, head, no range limit, autofire with no delay, recoil off,
-     * anti-aim off. The sliders below keep their values, so clearing rage gives
-     * the old aim back on the same frame. */
-    int rage;
     int aim, aim_key, aim_fov, aim_smooth, aim_bone, aim_dist, aim_fire;
     /* Humanization and bone randomization. Both are opt-in; the strength and
      * speed sliders keep their values while the switch is off. */
@@ -115,15 +147,11 @@ typedef struct {
     /* Only-visible switch for both aim and trigger. The LOS worker is linked
      * into this payload and pumped from Present. */
     int aim_los;
-    /* Anti-aim: a bounded view perturbation, not a server-side desync. It rides
-     * the same worker as the aim, is gated off while steering, firing or while
-     * the menu is up, and a bound key turns it into a hold. */
-    int aa, aa_mode, aa_speed, aa_range, aa_key;
+    /* Target choice. Nearest target ignores the crosshair distance and picks
+     * the closest body; nearest body picks the joint closest to the crosshair
+     * inside the FOV instead of the fixed bone group. */
+    int aim_nearest_target, aim_nearest_body;
     int trigger, trigger_key, trigger_delay, trigger_fov, trigger_head;
-    /* Nospread closes the client cone by zeroing the two spread carriers the
-     * snapshot reader resolved. It is a write, so it is a switch of its own. */
-    int nospread;
-    int norecoil, recoil_mode, recoil_strength;
     /* World markers and radar. Each loot switch maps onto the reader layer's
      * BR_Config flag of the same name, so the caches only fill for the kinds
      * that are actually drawn. */
@@ -132,6 +160,9 @@ typedef struct {
     /* Auto-loot: the vacuum write runs on a timer, and the interact key is held
      * while a container or a body is in reach so the game opens it itself. */
     int autoloot, autoloot_range, autoloot_key;
+    /* Insta loot: complete the reveal one cell per frame so a container opens
+     * with the whole grid already visible. Client-side, no animation wait. */
+    int insta_loot;
     int ign_dead, ign_prone, ign_party, ign_clan, ign_civilian;
     /* Top-left of the panel in surface pixels; -1 keeps it centred. The panel
      * is dragged by its title strip, so the position is a setting like any
@@ -141,8 +172,33 @@ typedef struct {
      * falls back to mouse automatically when the hook is unavailable. */
     int aim_mode;
     /* Legit mode: reaction window on a new target, a bounded camera turn rate
-     * and line-of-sight acquisition. The rage preset bypasses it. */
+     * and line-of-sight acquisition. */
     int aim_legit;
+    /* Presentation and filter settings used by the six-page menu. They mirror
+     * the shared schema: the panel paints them, cfg_apply publishes them, and
+     * cfg_save keeps them for the next launch. */
+    int show_self, show_clan, show_party, show_police, show_npcs;
+    int show_cops, show_robbers, show_civilians, show_prisoners;
+    int show_head, show_armor, show_weapon, esp_weapon_icon, esp_weapon_mk;
+    int esp_role_label, show_crouch;
+    int skel_dist, esp_text_dist, line_w;
+    int cham_on, vehicle_chams, vehicle_markers, vehicle_occupants, vehicle_owner;
+    int radar_world;
+    int price_source;
+    int loot_tiers[7];
+    int show_spread;
+    int trigger_los;
+    int ign_police, trig_ign_clan, trig_ign_party, trig_ign_police;
+    /* Silent aim bends the outgoing shot instead of steering the view.
+     * silent_head is the per-shot head chance; the remainder goes to the
+     * chest, so the two modes can be enabled independently. The redirect
+     * follows the Aimbot tab's hold key, FOV and range; silent_fire_ms is the
+     * automatic fire interval while that key is held. */
+    int silent, silent_head, silent_fire_ms;
+    /* Opt-in relocation of calls inside GameAssembly (camera lock, silent aim).
+     * Off by default; both features fall back to the mouse path. */
+    int code_patches;
+    unsigned char color[BR_COLOR_COUNT][3];
 } INT_CFG;
 
 static INT_CFG g_cfg = {
@@ -150,21 +206,37 @@ static INT_CFG g_cfg = {
     1,
     VK_INSERT, VK_F1,
     60000,
-    0,
     1, VK_XBUTTON2, 300, 100, RR_AIM_HEAD, 150,
     0,
     0, 35, 50, 0, 350, 1,
-    0, RR_ANTIAIM_JITTER, 60, 6, 0,
+    0, 0,
     0, 0, 80, 10, 0,
-    1,
-    0, 0, 100,
     1, 120, 1,
     1, 1, 1, 0, 1, 1, 1,
-    1, 12, 0x45
-    , 1, 0, 1, 1, 0         /* 'E' - VK_E is not a windows.h constant */
+    1, 12, 0x45, 1          /* autoloot, range, key, insta_loot ('E' - VK_E is not a windows.h constant) */
+    , 1, 0, 1, 1, 0         /* ign_dead, ign_prone, ign_party, ign_clan, ign_civilian */
     , -1, -1                /* menu position: centred until dragged */
     , 1                     /* camera lock on by default */
     , 1                     /* legit mode on by default */
+    , 0, 1, 1, 1, 1         /* show_self, show_clan, show_party, show_police, show_npcs */
+    , 1, 1, 1, 1            /* show_cops, show_robbers, show_civilians, show_prisoners */
+    , 1, 1, 1, 1, 1         /* head marker, armor, weapon, icons, mk */
+    , 1, 0                  /* role labels, crouching */
+    , 15000, 15000, 2       /* skeleton range, label range, box thickness */
+    , 0, 0, 0, 0, 1         /* chams, vehicle chams, markers, occupants, owner */
+    , 1                     /* radar world markers */
+    , 0                     /* price source: NPC sale price */
+    , { 1, 1, 1, 1, 1, 1, 1 } /* loot tiers */
+    , 0                     /* spread visualizer */
+    , 1                     /* trigger line of sight */
+    , 0, 1, 1, 0            /* ignore police, trigger ignores */
+    , 0, 90, 120            /* silent aim, headshot chance %, auto-fire ms */
+    , 0                     /* GameAssembly code patches: opt-in, default off */
+    , { { 0x56, 0xA8, 0xFF }, { 0xFF, 0xD6, 0x6E }, { 0xFF, 0xBE, 0x5C },
+        { 0xC9, 0x9B, 0xFF }, { 0x69, 0xB2, 0xFF }, { 0xFF, 0xFF, 0xFF },
+        { 0xFF, 0xFF, 0xFF }, { 0xFF, 0xFF, 0xFF }, { 0xFF, 0xFF, 0xFF },
+        { 0xFF, 0xFF, 0xFF }, { 0xFF, 0x56, 0x56 }, { 0x5A, 0xAA, 0xFF },
+        { 0x6F, 0xE8, 0x91 }, { 0xDA, 0x99, 0xFF }, { 0xC5, 0xA7, 0xFF } }
 };
 
 /* Owned by the render thread: it is the thread that polls the menu keys. */
@@ -199,13 +271,23 @@ static int ini_int(const char* text, const char* key, int fallback) {
     const char* p = text;
     size_t klen = strlen(key);
     while (p && *p) {
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
-        if (_strnicmp(p, key, klen) == 0) {
-            const char* v = p + klen;
-            while (*v == ' ' || *v == '\t' || *v == '=') ++v;
-            return atoi(v);
+        const char* line = p;
+        const char* v;
+        while (*line == ' ' || *line == '\t' || *line == '\r') ++line;
+        /* The key has to be the whole token. A plain prefix compare matches
+         * "radar" against "radar_world", "loot" against "loot_tier0" and
+         * "trigger" against "trigger_los", which silently reset those three
+         * switches on every load because those keys are written earlier. */
+        if (_strnicmp(line, key, klen) == 0) {
+            v = line + klen;
+            while (*v == ' ' || *v == '\t') ++v;
+            if (*v == '=') {
+                ++v;
+                while (*v == ' ' || *v == '\t' || *v == '=') ++v;
+                return atoi(v);
+            }
         }
-        p = strchr(p, '\n');
+        p = strchr(line, '\n');
         if (p) ++p;
     }
     return fallback;
@@ -218,38 +300,64 @@ static int vk_usable(int vk) { return vk >= 1 && vk <= 254; }
  * internal config here keeps one switch set instead of two that can disagree. */
 static void cfg_apply(void) {
     BR_Config* br = br_get();
+    int i;
     br->enabled = g_cfg.esp ? 1 : 0;
     br->show_box = g_cfg.boxes ? 1 : 0;
+    br->show_name = g_cfg.names ? 1 : 0;
+    br->show_distance = g_cfg.distance ? 1 : 0;
+    br->show_health = g_cfg.health ? 1 : 0;
+    br->show_skeleton = g_cfg.skeleton ? 1 : 0;
+    br->show_head = g_cfg.show_head ? 1 : 0;
+    br->show_armor = g_cfg.show_armor ? 1 : 0;
+    br->show_weapon = g_cfg.show_weapon ? 1 : 0;
+    br->esp_weapon_icon = g_cfg.esp_weapon_icon ? 1 : 0;
+    br->esp_weapon_mk = g_cfg.esp_weapon_mk ? 1 : 0;
+    br->esp_role_label = g_cfg.esp_role_label ? 1 : 0;
+    br->show_crouch = g_cfg.show_crouch ? 1 : 0;
+    br->show_self = g_cfg.show_self ? 1 : 0;
+    br->show_clan = g_cfg.show_clan ? 1 : 0;
+    br->show_party = g_cfg.show_party ? 1 : 0;
+    br->show_police = g_cfg.show_police ? 1 : 0;
+    br->show_npcs = g_cfg.show_npcs ? 1 : 0;
+    br->show_cops = g_cfg.show_cops ? 1 : 0;
+    br->show_robbers = g_cfg.show_robbers ? 1 : 0;
+    br->show_civilians = g_cfg.show_civilians ? 1 : 0;
+    br->show_prisoners = g_cfg.show_prisoners ? 1 : 0;
+    br->cham_on = g_cfg.cham_on ? 1 : 0;
+    br->vehicle_chams = g_cfg.vehicle_chams ? 1 : 0;
+    br->show_vehicle_markers = g_cfg.vehicle_markers ? 1 : 0;
+    br->show_vehicle_occupants = g_cfg.vehicle_occupants ? 1 : 0;
+    br->show_vehicle_owner = g_cfg.vehicle_owner ? 1 : 0;
+    br->line_w = g_cfg.line_w;
     br->aim_ignore_dead  = g_cfg.ign_dead  ? 1 : 0;
     br->aim_ignore_prone = g_cfg.ign_prone ? 1 : 0;
     br->aim_ignore_party = g_cfg.ign_party ? 1 : 0;
     br->aim_ignore_clan  = g_cfg.ign_clan  ? 1 : 0;
     br->aim_ignore_civilian = g_cfg.ign_civilian ? 1 : 0;
-    /* Mirror the clan/party switches into the shared relationship mask. The
-     * picker reads dead/prone from the flags above and uses this mask for the
-     * relationship bits; the external overlay and the legacy aa_target_* keys
-     * read the same two fields. */
-    {
-        int allowed = RR_REL_POLICE;
-        if (!g_cfg.ign_clan)  allowed |= RR_REL_CLAN;
-        if (!g_cfg.ign_party) allowed |= RR_REL_PARTY;
-        br->aim_targets = allowed;
-        br->trigger_targets = allowed;
-    }
-    br->show_name = g_cfg.names ? 1 : 0;
-    br->show_distance = g_cfg.distance ? 1 : 0;
-    br->show_health = g_cfg.health ? 1 : 0;
-    br->show_skeleton = g_cfg.skeleton ? 1 : 0;
+    /* Relationship target masks. The picker reads dead/prone from the flags
+     * above and uses these masks for the relationship bits; the external
+     * overlay and the legacy aa_target_* keys read the same fields. */
+    br->aim_targets =
+        (g_cfg.ign_police ? 0 : RR_REL_POLICE) |
+        (g_cfg.ign_clan ? 0 : RR_REL_CLAN) |
+        (g_cfg.ign_party ? 0 : RR_REL_PARTY);
+    br->trigger_targets =
+        (g_cfg.trig_ign_police ? 0 : RR_REL_POLICE) |
+        (g_cfg.trig_ign_clan ? 0 : RR_REL_CLAN) |
+        (g_cfg.trig_ign_party ? 0 : RR_REL_PARTY);
     br->aa_show_fov = g_cfg.fov_circle ? 1 : 0;
     br->max_distance = g_cfg.max_dist;
-    br->esp_text_distance = g_cfg.max_dist;
-    br->skel_distance = g_cfg.max_dist;
-    br->rage = g_cfg.rage ? 1 : 0;
+    br->esp_text_distance = g_cfg.esp_text_dist;
+    br->skel_distance = g_cfg.skel_dist;
     br->aim_enabled = g_cfg.aim ? 1 : 0;
+    br->aim_mode = g_cfg.aim_mode;
     br->aim_key = g_cfg.aim_key;
     br->aim_fov = g_cfg.aim_fov;
     br->aim_smooth = g_cfg.aim_smooth;
     br->aim_legit = g_cfg.aim_legit ? 1 : 0;
+    br->silent_aim = g_cfg.silent ? 1 : 0;
+    br->silent_head = g_cfg.silent_head;
+    br->silent_fire_ms = g_cfg.silent_fire_ms;
     br->aa_bone = g_cfg.aim_bone;
     br->aa_dist = g_cfg.aim_dist;
     br->aim_humanize = g_cfg.aim_humanize ? 1 : 0;
@@ -257,31 +365,23 @@ static void cfg_apply(void) {
     br->aim_humanize_speed = g_cfg.aim_humanize_speed;
     br->aim_bone_random = g_cfg.aim_bone_random ? 1 : 0;
     br->aim_bone_interval = g_cfg.aim_bone_interval;
-    /* One visible-only switch on this menu drives both aim and trigger; the
-     * external menu keeps the two independent. */
     br->aa_los_on = g_cfg.aim_los ? 1 : 0;
-    br->trigger_los = g_cfg.aim_los ? 1 : 0;
+    br->trigger_los = g_cfg.trigger_los ? 1 : 0;
     br->aim_require_fire = g_cfg.aim_fire ? 1 : 0;
-    br->antiaim_enabled = g_cfg.aa ? 1 : 0;
-    br->antiaim_mode = g_cfg.aa_mode;
-    br->antiaim_speed = g_cfg.aa_speed;
-    br->antiaim_range = g_cfg.aa_range;
-    br->antiaim_key = g_cfg.aa_key;
+    br->aim_nearest_target = g_cfg.aim_nearest_target ? 1 : 0;
+    br->aim_nearest_body = g_cfg.aim_nearest_body ? 1 : 0;
+    br->insta_loot = g_cfg.insta_loot ? 1 : 0;
     br->trigger_enabled = g_cfg.trigger ? 1 : 0;
     br->trigger_key = g_cfg.trigger_key;
     br->trigger_delay = g_cfg.trigger_delay;
     br->trigger_fov = g_cfg.trigger_fov;
     br->trigger_head_only = g_cfg.trigger_head ? 1 : 0;
-    br->nospread = g_cfg.nospread ? 1 : 0;
-    br->norecoil_enabled = g_cfg.norecoil ? 1 : 0;
-    br->norecoil_mode = g_cfg.recoil_mode;
-    br->norecoil_strength = g_cfg.recoil_strength;
     /* Marker and radar switches. Loot scanning is what fills the caches the
      * radar and the world markers read, so a switch that draws also enables the
      * matching reader flag. Prices ride on the same pass. */
     br->radar_on = g_cfg.radar ? 1 : 0;
     br->radar_range = g_cfg.radar_range;
-    br->radar_world = g_cfg.radar_loot ? 1 : 0;
+    br->radar_world = g_cfg.radar_world ? 1 : 0;
     br->show_loot = g_cfg.loot ? 1 : 0;
     br->show_loot_nodes = g_cfg.loot_nodes ? 1 : 0;
     br->show_containers = g_cfg.containers ? 1 : 0;
@@ -289,58 +389,111 @@ static void cfg_apply(void) {
     br->show_dropped_loot = g_cfg.dropped ? 1 : 0;
     br->show_vehicle_loot = g_cfg.vehicle_loot ? 1 : 0;
     br->show_loot_price = g_cfg.prices ? 1 : 0;
-    br->loot_price_source = RR_LOOT_PRICE_BASE;
-    br->loot_tier_none = br->loot_tier_common = br->loot_tier_uncommon =
-        br->loot_tier_rare = br->loot_tier_epic = br->loot_tier_legendary =
-        br->loot_tier_exotic = 1;
+    br->loot_price_source = (g_cfg.price_source >= 0 && g_cfg.price_source <= 2)
+                                ? g_cfg.price_source : 0;
+    br->show_spread_visualizer = g_cfg.show_spread ? 1 : 0;
+    br->loot_tier_none = g_cfg.loot_tiers[0] ? 1 : 0;
+    br->loot_tier_common = g_cfg.loot_tiers[1] ? 1 : 0;
+    br->loot_tier_uncommon = g_cfg.loot_tiers[2] ? 1 : 0;
+    br->loot_tier_rare = g_cfg.loot_tiers[3] ? 1 : 0;
+    br->loot_tier_epic = g_cfg.loot_tiers[4] ? 1 : 0;
+    br->loot_tier_legendary = g_cfg.loot_tiers[5] ? 1 : 0;
+    br->loot_tier_exotic = g_cfg.loot_tiers[6] ? 1 : 0;
+    br->autoloot = g_cfg.autoloot ? 1 : 0;
+    br->autoloot_range = g_cfg.autoloot_range;
+    br->autoloot_key = g_cfg.autoloot_key;
+    br->menu_key = g_cfg.menu_key;
+    br->insert_key = g_cfg.insert_key;
+    for (i = 0; i < BR_COLOR_COUNT; ++i)
+        memcpy(br->color[i].rgb, g_cfg.color[i], 3);
     /* The aim worker keeps its hands off while the menu is up. */
     br->menu_open = g_menu_open ? 1 : 0;
     rr_aim_set_camera_mode(g_cfg.aim_mode);
+    game_allow_code_patches(g_cfg.code_patches);
 }
 
 static void cfg_save(void) {
-    FILE* f = fopen(RR_INT_INI, "wb");
+    char path[512];
+    FILE* f;
+    artifact_path(RR_INT_INI_NAME, path, sizeof path);
+    f = fopen(path, "wb");
     if (!f) return;
     fprintf(f, "esp=%d\nnames=%d\nboxes=%d\ndistance=%d\nhealth=%d\nskeleton=%d\n",
             g_cfg.esp, g_cfg.names, g_cfg.boxes, g_cfg.distance, g_cfg.health, g_cfg.skeleton);
     fprintf(f, "max_dist=%d\ninsert_key=%d\nmenu_key=%d\n",
             g_cfg.max_dist, g_cfg.insert_key, g_cfg.menu_key);
-    fprintf(f, "fov_circle=%d\nrage=%d\n", g_cfg.fov_circle, g_cfg.rage);
-    fprintf(f, "ign_dead=%d\nign_prone=%d\nign_party=%d\nign_clan=%d\nign_civilian=%d\n",
+    fprintf(f, "fov_circle=%d\n", g_cfg.fov_circle);
+    fprintf(f, "skel_dist=%d\nesp_text_dist=%d\nline_w=%d\n",
+            g_cfg.skel_dist, g_cfg.esp_text_dist, g_cfg.line_w);
+    fprintf(f, "show_self=%d\nshow_clan=%d\nshow_party=%d\nshow_police=%d\nshow_npcs=%d\n"
+               "show_cops=%d\nshow_robbers=%d\nshow_civilians=%d\nshow_prisoners=%d\n",
+            g_cfg.show_self, g_cfg.show_clan, g_cfg.show_party, g_cfg.show_police,
+            g_cfg.show_npcs, g_cfg.show_cops, g_cfg.show_robbers,
+            g_cfg.show_civilians, g_cfg.show_prisoners);
+    fprintf(f, "show_head=%d\nshow_armor=%d\nshow_weapon=%d\nesp_weapon_icon=%d\n"
+               "esp_weapon_mk=%d\nesp_role_label=%d\nshow_crouch=%d\n",
+            g_cfg.show_head, g_cfg.show_armor, g_cfg.show_weapon,
+            g_cfg.esp_weapon_icon, g_cfg.esp_weapon_mk, g_cfg.esp_role_label,
+            g_cfg.show_crouch);
+    fprintf(f, "cham_on=%d\nvehicle_chams=%d\nvehicle_markers=%d\n"
+               "vehicle_occupants=%d\nvehicle_owner=%d\n",
+            g_cfg.cham_on, g_cfg.vehicle_chams, g_cfg.vehicle_markers,
+            g_cfg.vehicle_occupants, g_cfg.vehicle_owner);
+    fprintf(f, "radar_world=%d\nprice_source=%d\nshow_spread=%d\ntrigger_los=%d\n",
+            g_cfg.radar_world, g_cfg.price_source, g_cfg.show_spread,
+            g_cfg.trigger_los);
+    fprintf(f, "ign_dead=%d\nign_prone=%d\nign_party=%d\nign_clan=%d\n"
+               "ign_civilian=%d\nign_police=%d\n"
+               "trig_ign_clan=%d\ntrig_ign_party=%d\ntrig_ign_police=%d\n",
             g_cfg.ign_dead, g_cfg.ign_prone, g_cfg.ign_party, g_cfg.ign_clan,
-            g_cfg.ign_civilian);
+            g_cfg.ign_civilian, g_cfg.ign_police,
+            g_cfg.trig_ign_clan, g_cfg.trig_ign_party, g_cfg.trig_ign_police);
+    {
+        int tier;
+        for (tier = 0; tier < 7; ++tier)
+            fprintf(f, "loot_tier%d=%d\n", tier, g_cfg.loot_tiers[tier]);
+        for (tier = 0; tier < BR_COLOR_COUNT; ++tier)
+            fprintf(f, "color%d=%d\n", tier,
+                    (g_cfg.color[tier][0] << 16) |
+                    (g_cfg.color[tier][1] << 8) |
+                    g_cfg.color[tier][2]);
+    }
     fprintf(f, "aim=%d\naim_key=%d\naim_fov=%d\naim_smooth=%d\naim_bone=%d\naim_dist=%d\n",
             g_cfg.aim, g_cfg.aim_key, g_cfg.aim_fov, g_cfg.aim_smooth,
             g_cfg.aim_bone, g_cfg.aim_dist);
     fprintf(f, "aim_fire=%d\naim_mode=%d\naim_legit=%d\n",
             g_cfg.aim_fire, g_cfg.aim_mode, g_cfg.aim_legit);
+    fprintf(f, "silent=%d\nsilent_head=%d\nsilent_fire_ms=%d\ncode_patches=%d\n",
+            g_cfg.silent, g_cfg.silent_head, g_cfg.silent_fire_ms, g_cfg.code_patches);
     fprintf(f, "aim_humanize=%d\naim_humanize_strength=%d\naim_humanize_speed=%d\n"
-               "aim_bone_random=%d\naim_bone_interval=%d\naim_los=%d\n",
+               "aim_bone_random=%d\naim_bone_interval=%d\naim_los=%d\n"
+               "aim_nearest_target=%d\naim_nearest_body=%d\n",
             g_cfg.aim_humanize, g_cfg.aim_humanize_strength, g_cfg.aim_humanize_speed,
-            g_cfg.aim_bone_random, g_cfg.aim_bone_interval, g_cfg.aim_los);
-    fprintf(f, "aa=%d\naa_mode=%d\naa_speed=%d\naa_range=%d\naa_key=%d\n",
-            g_cfg.aa, g_cfg.aa_mode, g_cfg.aa_speed, g_cfg.aa_range, g_cfg.aa_key);
-    fprintf(f, "trigger=%d\ntrigger_key=%d\ntrigger_delay=%d\ntrigger_fov=%d\ntrigger_head=%d\n"
-               "norecoil=%d\nrecoil_mode=%d\nrecoil_strength=%d\n",
+            g_cfg.aim_bone_random, g_cfg.aim_bone_interval, g_cfg.aim_los,
+            g_cfg.aim_nearest_target, g_cfg.aim_nearest_body);
+    fprintf(f, "trigger=%d\ntrigger_key=%d\ntrigger_delay=%d\ntrigger_fov=%d\ntrigger_head=%d\n",
             g_cfg.trigger, g_cfg.trigger_key, g_cfg.trigger_delay, g_cfg.trigger_fov,
-            g_cfg.trigger_head, g_cfg.norecoil, g_cfg.recoil_mode, g_cfg.recoil_strength);
-    fprintf(f, "nospread=%d\n", g_cfg.nospread);
+            g_cfg.trigger_head);
     fprintf(f, "radar=%d\nradar_range=%d\nradar_loot=%d\n",
-            g_cfg.radar, g_cfg.radar_range, g_cfg.radar_loot);
+            g_cfg.radar, g_cfg.radar_range, g_cfg.radar_world);
     fprintf(f, "loot=%d\nloot_nodes=%d\ncontainers=%d\ndoors=%d\ndropped=%d\n"
                "vehicle_loot=%d\nprices=%d\n",
             g_cfg.loot, g_cfg.loot_nodes, g_cfg.containers, g_cfg.doors,
             g_cfg.dropped, g_cfg.vehicle_loot, g_cfg.prices);
-    fprintf(f, "autoloot=%d\nautoloot_range=%d\nautoloot_key=%d\n",
-            g_cfg.autoloot, g_cfg.autoloot_range, g_cfg.autoloot_key);
+    fprintf(f, "autoloot=%d\nautoloot_range=%d\nautoloot_key=%d\ninsta_loot=%d\n",
+            g_cfg.autoloot, g_cfg.autoloot_range, g_cfg.autoloot_key,
+            g_cfg.insta_loot);
     fprintf(f, "menu_x=%d\nmenu_y=%d\n", g_cfg.menu_x, g_cfg.menu_y);
     fclose(f);
 }
 
 static void cfg_load(void) {
-    FILE* f = fopen(RR_INT_INI, "rb");
+    char path[512];
+    FILE* f;
     char buf[4096];
     size_t n;
+    artifact_path(RR_INT_INI_NAME, path, sizeof path);
+    f = fopen(path, "rb");
     if (!f) return;
     n = fread(buf, 1, sizeof buf - 1, f);
     fclose(f);
@@ -355,12 +508,64 @@ static void cfg_load(void) {
     g_cfg.insert_key = ini_int(buf, "insert_key", g_cfg.insert_key);
     g_cfg.menu_key = ini_int(buf, "menu_key", g_cfg.menu_key);
     g_cfg.fov_circle = ini_int(buf, "fov_circle", g_cfg.fov_circle);
-    g_cfg.rage     = ini_int(buf, "rage", g_cfg.rage);
+    g_cfg.skel_dist = ini_int(buf, "skel_dist", g_cfg.skel_dist);
+    g_cfg.esp_text_dist = ini_int(buf, "esp_text_dist", g_cfg.esp_text_dist);
+    g_cfg.line_w = ini_int(buf, "line_w", g_cfg.line_w);
+    g_cfg.show_self = ini_int(buf, "show_self", g_cfg.show_self);
+    g_cfg.show_clan = ini_int(buf, "show_clan", g_cfg.show_clan);
+    g_cfg.show_party = ini_int(buf, "show_party", g_cfg.show_party);
+    g_cfg.show_police = ini_int(buf, "show_police", g_cfg.show_police);
+    g_cfg.show_npcs = ini_int(buf, "show_npcs", g_cfg.show_npcs);
+    g_cfg.show_cops = ini_int(buf, "show_cops", g_cfg.show_cops);
+    g_cfg.show_robbers = ini_int(buf, "show_robbers", g_cfg.show_robbers);
+    g_cfg.show_civilians = ini_int(buf, "show_civilians", g_cfg.show_civilians);
+    g_cfg.show_prisoners = ini_int(buf, "show_prisoners", g_cfg.show_prisoners);
+    g_cfg.show_head = ini_int(buf, "show_head", g_cfg.show_head);
+    g_cfg.show_armor = ini_int(buf, "show_armor", g_cfg.show_armor);
+    g_cfg.show_weapon = ini_int(buf, "show_weapon", g_cfg.show_weapon);
+    g_cfg.esp_weapon_icon = ini_int(buf, "esp_weapon_icon", g_cfg.esp_weapon_icon);
+    g_cfg.esp_weapon_mk = ini_int(buf, "esp_weapon_mk", g_cfg.esp_weapon_mk);
+    g_cfg.esp_role_label = ini_int(buf, "esp_role_label", g_cfg.esp_role_label);
+    g_cfg.show_crouch = ini_int(buf, "show_crouch", g_cfg.show_crouch);
+    g_cfg.cham_on = ini_int(buf, "cham_on", g_cfg.cham_on);
+    g_cfg.vehicle_chams = ini_int(buf, "vehicle_chams", g_cfg.vehicle_chams);
+    g_cfg.vehicle_markers = ini_int(buf, "vehicle_markers", g_cfg.vehicle_markers);
+    g_cfg.vehicle_occupants = ini_int(buf, "vehicle_occupants", g_cfg.vehicle_occupants);
+    g_cfg.vehicle_owner = ini_int(buf, "vehicle_owner", g_cfg.vehicle_owner);
+    g_cfg.radar_world = ini_int(buf, "radar_world",
+                                ini_int(buf, "radar_loot", g_cfg.radar_world));
+    g_cfg.price_source = ini_int(buf, "price_source", g_cfg.price_source);
+    g_cfg.show_spread = ini_int(buf, "show_spread", g_cfg.show_spread);
+    g_cfg.trigger_los = ini_int(buf, "trigger_los", g_cfg.trigger_los);
     g_cfg.ign_dead = ini_int(buf, "ign_dead", g_cfg.ign_dead);
     g_cfg.ign_prone = ini_int(buf, "ign_prone", g_cfg.ign_prone);
     g_cfg.ign_party = ini_int(buf, "ign_party", g_cfg.ign_party);
     g_cfg.ign_clan = ini_int(buf, "ign_clan", g_cfg.ign_clan);
     g_cfg.ign_civilian = ini_int(buf, "ign_civilian", g_cfg.ign_civilian);
+    g_cfg.ign_police = ini_int(buf, "ign_police", g_cfg.ign_police);
+    g_cfg.trig_ign_clan = ini_int(buf, "trig_ign_clan", g_cfg.trig_ign_clan);
+    g_cfg.trig_ign_party = ini_int(buf, "trig_ign_party", g_cfg.trig_ign_party);
+    g_cfg.trig_ign_police = ini_int(buf, "trig_ign_police", g_cfg.trig_ign_police);
+    {
+        int tier;
+        for (tier = 0; tier < 7; ++tier) {
+            char key[24];
+            _snprintf_s(key, sizeof key, _TRUNCATE, "loot_tier%d", tier);
+            g_cfg.loot_tiers[tier] = ini_int(buf, key, g_cfg.loot_tiers[tier]);
+        }
+        for (tier = 0; tier < BR_COLOR_COUNT; ++tier) {
+            char key[24];
+            const int fallback = (g_cfg.color[tier][0] << 16) |
+                                 (g_cfg.color[tier][1] << 8) |
+                                 g_cfg.color[tier][2];
+            int packed;
+            _snprintf_s(key, sizeof key, _TRUNCATE, "color%d", tier);
+            packed = ini_int(buf, key, fallback);
+            g_cfg.color[tier][0] = (unsigned char)((packed >> 16) & 0xFF);
+            g_cfg.color[tier][1] = (unsigned char)((packed >> 8) & 0xFF);
+            g_cfg.color[tier][2] = (unsigned char)(packed & 0xFF);
+        }
+    }
     g_cfg.aim      = ini_int(buf, "aim", g_cfg.aim);
     g_cfg.aim_key  = ini_int(buf, "aim_key", g_cfg.aim_key);
     g_cfg.aim_fov  = ini_int(buf, "aim_fov", g_cfg.aim_fov);
@@ -370,6 +575,10 @@ static void cfg_load(void) {
     g_cfg.aim_fire = ini_int(buf, "aim_fire", g_cfg.aim_fire);
     g_cfg.aim_mode = ini_int(buf, "aim_mode", g_cfg.aim_mode);
     g_cfg.aim_legit = ini_int(buf, "aim_legit", g_cfg.aim_legit);
+    g_cfg.silent = ini_int(buf, "silent", g_cfg.silent);
+    g_cfg.silent_head = ini_int(buf, "silent_head", g_cfg.silent_head);
+    g_cfg.silent_fire_ms = ini_int(buf, "silent_fire_ms", g_cfg.silent_fire_ms);
+    g_cfg.code_patches = ini_int(buf, "code_patches", g_cfg.code_patches);
     g_cfg.aim_humanize = ini_int(buf, "aim_humanize", g_cfg.aim_humanize);
     g_cfg.aim_humanize_strength = ini_int(buf, "aim_humanize_strength",
                                           g_cfg.aim_humanize_strength);
@@ -379,20 +588,13 @@ static void cfg_load(void) {
     g_cfg.aim_bone_interval = ini_int(buf, "aim_bone_interval",
                                       g_cfg.aim_bone_interval);
     g_cfg.aim_los = ini_int(buf, "aim_los", g_cfg.aim_los);
-    g_cfg.aa       = ini_int(buf, "aa", g_cfg.aa);
-    g_cfg.aa_mode  = ini_int(buf, "aa_mode", g_cfg.aa_mode);
-    g_cfg.aa_speed = ini_int(buf, "aa_speed", g_cfg.aa_speed);
-    g_cfg.aa_range = ini_int(buf, "aa_range", g_cfg.aa_range);
-    g_cfg.aa_key   = ini_int(buf, "aa_key", g_cfg.aa_key);
+    g_cfg.aim_nearest_target = ini_int(buf, "aim_nearest_target", g_cfg.aim_nearest_target);
+    g_cfg.aim_nearest_body = ini_int(buf, "aim_nearest_body", g_cfg.aim_nearest_body);
     g_cfg.trigger  = ini_int(buf, "trigger", g_cfg.trigger);
     g_cfg.trigger_key = ini_int(buf, "trigger_key", g_cfg.trigger_key);
     g_cfg.trigger_delay = ini_int(buf, "trigger_delay", g_cfg.trigger_delay);
     g_cfg.trigger_fov = ini_int(buf, "trigger_fov", g_cfg.trigger_fov);
     g_cfg.trigger_head = ini_int(buf, "trigger_head", g_cfg.trigger_head);
-    g_cfg.nospread  = ini_int(buf, "nospread", g_cfg.nospread);
-    g_cfg.norecoil = ini_int(buf, "norecoil", g_cfg.norecoil);
-    g_cfg.recoil_mode = ini_int(buf, "recoil_mode", g_cfg.recoil_mode);
-    g_cfg.recoil_strength = ini_int(buf, "recoil_strength", g_cfg.recoil_strength);
     g_cfg.radar    = ini_int(buf, "radar", g_cfg.radar);
     g_cfg.radar_range = ini_int(buf, "radar_range", g_cfg.radar_range);
     g_cfg.radar_loot  = ini_int(buf, "radar_loot", g_cfg.radar_loot);
@@ -406,11 +608,19 @@ static void cfg_load(void) {
     g_cfg.autoloot = ini_int(buf, "autoloot", g_cfg.autoloot);
     g_cfg.autoloot_range = ini_int(buf, "autoloot_range", g_cfg.autoloot_range);
     g_cfg.autoloot_key = ini_int(buf, "autoloot_key", g_cfg.autoloot_key);
+    g_cfg.insta_loot = ini_int(buf, "insta_loot", g_cfg.insta_loot);
     g_cfg.menu_x   = ini_int(buf, "menu_x", g_cfg.menu_x);
     g_cfg.menu_y   = ini_int(buf, "menu_y", g_cfg.menu_y);
 
     if (g_cfg.max_dist < 1000) g_cfg.max_dist = 1000;
     if (g_cfg.max_dist > 200000) g_cfg.max_dist = 200000;
+    if (g_cfg.skel_dist < 0) g_cfg.skel_dist = 0;
+    if (g_cfg.skel_dist > 200000) g_cfg.skel_dist = 200000;
+    if (g_cfg.esp_text_dist < 0) g_cfg.esp_text_dist = 0;
+    if (g_cfg.esp_text_dist > 200000) g_cfg.esp_text_dist = 200000;
+    if (g_cfg.line_w < 1) g_cfg.line_w = 1;
+    if (g_cfg.line_w > 4) g_cfg.line_w = 4;
+    if (g_cfg.price_source < 0 || g_cfg.price_source > 2) g_cfg.price_source = 0;
     if (!vk_usable(g_cfg.insert_key)) g_cfg.insert_key = VK_INSERT;
     if (!vk_usable(g_cfg.menu_key)) g_cfg.menu_key = VK_F1;
     if (!vk_usable(g_cfg.aim_key)) g_cfg.aim_key = VK_XBUTTON2;
@@ -423,6 +633,12 @@ static void cfg_load(void) {
     if (g_cfg.aim_dist > 1000) g_cfg.aim_dist = 1000;
     if (g_cfg.aim_mode < 0 || g_cfg.aim_mode > 1) g_cfg.aim_mode = 1;
     if (g_cfg.aim_legit < 0 || g_cfg.aim_legit > 1) g_cfg.aim_legit = 1;
+    if (g_cfg.silent < 0 || g_cfg.silent > 1) g_cfg.silent = 0;
+    if (g_cfg.silent_head < 0) g_cfg.silent_head = 0;
+    if (g_cfg.silent_head > 100) g_cfg.silent_head = 100;
+    if (g_cfg.silent_fire_ms < 0) g_cfg.silent_fire_ms = 0;
+    if (g_cfg.silent_fire_ms > 1000) g_cfg.silent_fire_ms = 1000;
+    if (g_cfg.code_patches < 0 || g_cfg.code_patches > 1) g_cfg.code_patches = 0;
     if (g_cfg.aim_humanize < 0 || g_cfg.aim_humanize > 1) g_cfg.aim_humanize = 0;
     if (g_cfg.aim_humanize_strength < 0) g_cfg.aim_humanize_strength = 0;
     if (g_cfg.aim_humanize_strength > 100) g_cfg.aim_humanize_strength = 100;
@@ -432,19 +648,12 @@ static void cfg_load(void) {
     if (g_cfg.aim_bone_interval < 50) g_cfg.aim_bone_interval = 50;
     if (g_cfg.aim_bone_interval > 2000) g_cfg.aim_bone_interval = 2000;
     if (g_cfg.aim_los < 0 || g_cfg.aim_los > 1) g_cfg.aim_los = 1;
+    if (g_cfg.aim_nearest_target < 0 || g_cfg.aim_nearest_target > 1)
+        g_cfg.aim_nearest_target = 0;
+    if (g_cfg.aim_nearest_body < 0 || g_cfg.aim_nearest_body > 1)
+        g_cfg.aim_nearest_body = 0;
     if (g_cfg.trigger_fov < 1) g_cfg.trigger_fov = 1;
     if (g_cfg.trigger_fov > 80) g_cfg.trigger_fov = 80;
-    if (g_cfg.recoil_mode < 0) g_cfg.recoil_mode = 0;
-    if (g_cfg.recoil_mode > 2) g_cfg.recoil_mode = 2;
-    if (g_cfg.recoil_strength < 0) g_cfg.recoil_strength = 0;
-    if (g_cfg.recoil_strength > 200) g_cfg.recoil_strength = 200;
-    if (g_cfg.aa_mode < RR_ANTIAIM_SPIN || g_cfg.aa_mode > RR_ANTIAIM_RANDOM)
-        g_cfg.aa_mode = RR_ANTIAIM_JITTER;
-    if (g_cfg.aa_speed < 1) g_cfg.aa_speed = 1;
-    if (g_cfg.aa_speed > 100) g_cfg.aa_speed = 100;
-    if (g_cfg.aa_range < 1) g_cfg.aa_range = 1;
-    if (g_cfg.aa_range > 60) g_cfg.aa_range = 60;
-    if (g_cfg.aa_key < 0 || g_cfg.aa_key > 254) g_cfg.aa_key = 0;
     if (g_cfg.trigger_key < 0) g_cfg.trigger_key = 0;
     if (g_cfg.trigger_delay < 0) g_cfg.trigger_delay = 0;
     if (g_cfg.radar_range < 25) g_cfg.radar_range = 25;
@@ -452,11 +661,23 @@ static void cfg_load(void) {
     if (g_cfg.autoloot_range < 2) g_cfg.autoloot_range = 2;
     if (g_cfg.autoloot_range > 50) g_cfg.autoloot_range = 50;
     if (g_cfg.autoloot_key < 0 || g_cfg.autoloot_key > 254) g_cfg.autoloot_key = 0;
+    if (g_cfg.insta_loot < 0 || g_cfg.insta_loot > 1) g_cfg.insta_loot = 0;
+    if (g_cfg.trigger_los < 0 || g_cfg.trigger_los > 1) g_cfg.trigger_los = 1;
+    {
+        int tier;
+        for (tier = 0; tier < 7; ++tier)
+            if (g_cfg.loot_tiers[tier] < 0 || g_cfg.loot_tiers[tier] > 1)
+                g_cfg.loot_tiers[tier] = 1;
+    }
     if (g_cfg.ign_dead < 0 || g_cfg.ign_dead > 1) g_cfg.ign_dead = 1;
     if (g_cfg.ign_prone < 0 || g_cfg.ign_prone > 1) g_cfg.ign_prone = 0;
     if (g_cfg.ign_party < 0 || g_cfg.ign_party > 1) g_cfg.ign_party = 1;
     if (g_cfg.ign_clan < 0 || g_cfg.ign_clan > 1) g_cfg.ign_clan = 1;
     if (g_cfg.ign_civilian < 0 || g_cfg.ign_civilian > 1) g_cfg.ign_civilian = 0;
+    if (g_cfg.ign_police < 0 || g_cfg.ign_police > 1) g_cfg.ign_police = 0;
+    if (g_cfg.trig_ign_clan < 0 || g_cfg.trig_ign_clan > 1) g_cfg.trig_ign_clan = 1;
+    if (g_cfg.trig_ign_party < 0 || g_cfg.trig_ign_party > 1) g_cfg.trig_ign_party = 1;
+    if (g_cfg.trig_ign_police < 0 || g_cfg.trig_ign_police > 1) g_cfg.trig_ign_police = 0;
     if (g_cfg.menu_x < 0 || g_cfg.menu_y < 0) {
         g_cfg.menu_x = -1;
         g_cfg.menu_y = -1;
@@ -478,9 +699,9 @@ static IDWriteTextFormat*    g_fmt = NULL;
 static IDWriteTextFormat*    g_fmt_l = NULL;
 static IDWriteTextFormat*    g_fmt_r = NULL;
 static IDWriteTextFormat*    g_fmt_t = NULL;
-/* Unified menu faces. Bahnschrift is the closest stock Windows match for the
- * condensed technical look; make_ui_fmt falls back to Segoe UI when it is not
- * installed. Values stay monospaced so digits do not dance while dragging. */
+/* Unified menu faces. The GameSense-remake skin uses Tahoma/Verdana shapes:
+ * a compact grotesque for labels, bold values that stay monospaced so digits
+ * do not dance while dragging, and a small centred face for the tab rail. */
 static IDWriteTextFormat*    g_fmt_ui = NULL;
 static IDWriteTextFormat*    g_fmt_uiv = NULL;
 static IDWriteTextFormat*    g_fmt_big = NULL;
@@ -488,9 +709,34 @@ static IDWriteTextFormat*    g_fmt_small = NULL;
 static IDWriteTextFormat*    g_fmt_small_r = NULL;
 static IDWriteTextFormat*    g_fmt_key = NULL;
 static IDWriteTextFormat*    g_fmt_tab = NULL;
+static IDWriteTextFormat*    g_fmt_tiny = NULL;
+/* Native menu faces. Sizes are CSS pixels from menu.html; the panel transform
+ * scales them together with the geometry. */
+static IDWriteTextFormat*    g_fmt_h2 = NULL;
+static IDWriteTextFormat*    g_fmt_note = NULL;
+static IDWriteTextFormat*    g_fmt_brand = NULL;
+static IDWriteTextFormat*    g_fmt_pill = NULL;
+static IDWriteTextFormat*    g_fmt_btn = NULL;
+static IDWriteTextFormat*    g_fmt_combo = NULL;
+static IDWriteTextFormat*    g_fmt_bind = NULL;
+static IDWriteTextFormat*    g_fmt_hex = NULL;
 static volatile LONG         g_draw_on = 1;
 static volatile LONG         g_frames = 0;
 static volatile LONG         g_players_seen = 0;
+
+/* Frame-cost telemetry, accumulated over one heartbeat window. QPC is used
+ * because the 15.6 ms GetTickCount granularity cannot see a 2 ms snapshot or a
+ * text-layout stall. */
+static LONGLONG g_qpc_freq = 0;
+static unsigned long long g_prof_snap_ticks = 0, g_prof_draw_ticks = 0, g_prof_los_ticks = 0;
+static unsigned g_prof_frames = 0, g_prof_snaps = 0, g_prof_los_calls = 0;
+static unsigned g_prof_text_builds = 0, g_prof_loot_labels = 0;
+
+static unsigned long long prof_ticks(void) {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return (unsigned long long)t.QuadPart;
+}
 
 typedef HRESULT(STDMETHODCALLTYPE* PresentFn)(IDXGISwapChain*, UINT, UINT);
 typedef HRESULT(STDMETHODCALLTYPE* Present1Fn)(IDXGISwapChain*, UINT, UINT,
@@ -499,6 +745,13 @@ typedef HRESULT(STDMETHODCALLTYPE* ResizeFn)(IDXGISwapChain*, UINT, UINT, UINT, 
 static PresentFn  g_present_orig = NULL;
 static Present1Fn g_present1_orig = NULL;
 static ResizeFn   g_resize_orig = NULL;
+/* Trampolines that live inside dxgi's own executable range. Both the vtable and
+ * any cached method pointer are redirected to these instead of to this image:
+ * a pointer into dxgi is indistinguishable from a legitimate one at the only
+ * check that is cheap to make - which module a target address belongs to. */
+static void*      g_present_stub = NULL;
+static void*      g_present1_stub = NULL;
+static void*      g_resize_stub = NULL;
 static void**    g_vt = NULL;
 static int       g_fmt_logged = 0;
 static int       g_fail_logged = 0;
@@ -673,180 +926,205 @@ static int d2d_init(IDXGISwapChain* swap) {
         }
         if (g_fmt_t) g_fmt_t->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
-        /* Unified menu faces. */
+        /* Native menu faces, sized from menu.html: 11.5px body, 10.5px panel
+         * headings, 9.5px notes, 8px rail labels. */
         if (!g_fmt_ui)
-            g_fmt_ui = make_ui_fmt(L"Bahnschrift", DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                                   14.0f, DWRITE_TEXT_ALIGNMENT_LEADING);
+            g_fmt_ui = make_ui_fmt(L"Verdana", DWRITE_FONT_WEIGHT_NORMAL,
+                                   11.5f, DWRITE_TEXT_ALIGNMENT_LEADING);
         if (!g_fmt_uiv)
-            g_fmt_uiv = make_ui_fmt(L"Consolas", DWRITE_FONT_WEIGHT_NORMAL,
-                                    13.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+            g_fmt_uiv = make_ui_fmt(L"Tahoma", DWRITE_FONT_WEIGHT_BOLD,
+                                    9.5f, DWRITE_TEXT_ALIGNMENT_CENTER);
         if (!g_fmt_big)
-            g_fmt_big = make_ui_fmt(L"Bahnschrift", DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                                    24.0f, DWRITE_TEXT_ALIGNMENT_LEADING);
+            g_fmt_big = make_ui_fmt(L"Tahoma", DWRITE_FONT_WEIGHT_BOLD,
+                                    11.0f, DWRITE_TEXT_ALIGNMENT_LEADING);
         if (!g_fmt_small)
-            g_fmt_small = make_ui_fmt(L"Bahnschrift", DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                                      10.5f, DWRITE_TEXT_ALIGNMENT_LEADING);
+            g_fmt_small = make_ui_fmt(L"Tahoma", DWRITE_FONT_WEIGHT_NORMAL,
+                                      10.0f, DWRITE_TEXT_ALIGNMENT_LEADING);
         if (!g_fmt_small_r)
-            g_fmt_small_r = make_ui_fmt(L"Bahnschrift", DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                                        10.5f, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            g_fmt_small_r = make_ui_fmt(L"Tahoma", DWRITE_FONT_WEIGHT_NORMAL,
+                                        10.0f, DWRITE_TEXT_ALIGNMENT_TRAILING);
         if (!g_fmt_key)
             g_fmt_key = make_ui_fmt(L"Consolas", DWRITE_FONT_WEIGHT_NORMAL,
-                                    12.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                    9.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
         if (!g_fmt_tab)
-            g_fmt_tab = make_ui_fmt(L"Bahnschrift", DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                                    13.5f, DWRITE_TEXT_ALIGNMENT_LEADING);
+            g_fmt_tab = make_ui_fmt(L"Verdana", DWRITE_FONT_WEIGHT_NORMAL,
+                                    8.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+        if (!g_fmt_tiny)
+            g_fmt_tiny = make_ui_fmt(L"Tahoma", DWRITE_FONT_WEIGHT_NORMAL,
+                                     9.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+        if (!g_fmt_h2)
+            g_fmt_h2 = make_ui_fmt(L"Tahoma", DWRITE_FONT_WEIGHT_BOLD,
+                                   10.5f, DWRITE_TEXT_ALIGNMENT_LEADING);
+        if (!g_fmt_note) {
+            g_fmt_note = make_ui_fmt(L"Tahoma", DWRITE_FONT_WEIGHT_NORMAL,
+                                     9.5f, DWRITE_TEXT_ALIGNMENT_LEADING);
+            if (g_fmt_note)
+                g_fmt_note->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        }
+        if (!g_fmt_brand)
+            g_fmt_brand = make_ui_fmt(L"Verdana", DWRITE_FONT_WEIGHT_BOLD,
+                                      9.5f, DWRITE_TEXT_ALIGNMENT_LEADING);
+        if (!g_fmt_pill)
+            g_fmt_pill = make_ui_fmt(L"Tahoma", DWRITE_FONT_WEIGHT_NORMAL,
+                                     9.5f, DWRITE_TEXT_ALIGNMENT_LEADING);
+        if (!g_fmt_btn)
+            g_fmt_btn = make_ui_fmt(L"Tahoma", DWRITE_FONT_WEIGHT_NORMAL,
+                                    10.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+        if (!g_fmt_combo)
+            g_fmt_combo = make_ui_fmt(L"Verdana", DWRITE_FONT_WEIGHT_NORMAL,
+                                      11.0f, DWRITE_TEXT_ALIGNMENT_LEADING);
+        if (!g_fmt_bind)
+            g_fmt_bind = make_ui_fmt(L"Verdana", DWRITE_FONT_WEIGHT_NORMAL,
+                                     11.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+        if (!g_fmt_hex)
+            g_fmt_hex = make_ui_fmt(L"Consolas", DWRITE_FONT_WEIGHT_NORMAL,
+                                    9.0f, DWRITE_TEXT_ALIGNMENT_LEADING);
     }
     ilog("d2d: context ready, device=%p", (void*)g_dev);
     return 1;
 }
 
-static UINT32 color_for(const RR_PLAYER* p) {
-    if (p->relationships & RR_REL_PARTY) return 0xFF7FB2FF;
-    if (p->relationships & RR_REL_CLAN)  return 0xFF7CFF7C;
-    switch (rr_role_category(p->role)) {
-        case RR_ROLE_COP:   return 0xFF4D7CFF;
-        case RR_ROLE_NPC:   return 0xFFB4B4B4;
-        case RR_ROLE_ROBBER: return 0xFFFF6B6B;
-        default:             return 0xFFFFFFFF;
+/* ---- shared drawing and key helpers ------------------------------------- */
+
+/* Edge and repeat state for a polled virtual key. The panel polls keys instead
+ * of taking window messages: the game's input gate owns the message stream, so
+ * this is the only path that works whether or not the game has focus. */
+typedef struct { int held; DWORD next; } KEYREP;
+
+static int key_down(int vk) {
+    return vk > 0 && vk < 256 && (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+
+/* One event per physical press; no repeat. Menu and Escape use this. */
+static int key_edge(int vk, KEYREP* k) {
+    const int down = key_down(vk);
+    const int edge = down && !k->held;
+    k->held = down;
+    return edge;
+}
+
+/* First press immediately, then 400 ms before the first repeat and 45 ms
+ * between the rest. Arrow and page keys use this to scroll. */
+static int key_rep(int vk, KEYREP* k) {
+    const DWORD now = GetTickCount();
+    const int down = key_down(vk);
+    int hit = 0;
+    if (!down) {
+        k->held = 0;
+        k->next = 0;
+        return 0;
     }
+    if (!k->held) {
+        k->held = 1;
+        hit = 1;
+        k->next = now + 400u;
+    } else if ((long)(now - k->next) >= 0) {
+        hit = 1;
+        k->next = now + 45u;
+    }
+    return hit;
 }
 
-static void draw_text(const wchar_t* s, float cx, float y, float maxw, UINT32 argb) {
-    D2D1_RECT_F r;
-    if (!g_d2d_ctx || !g_fmt || !g_brush) return;
-    r.left = cx - maxw * 0.5f;
-    r.top = y;
-    r.right = cx + maxw * 0.5f;
-    r.bottom = y + 16.0f;
-    g_brush->SetColor(col(argb, 1.0f));
-    g_d2d_ctx->DrawText(s, (UINT32)wcslen(s), g_fmt, r, g_brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-}
-
-/* Unity stores strings as UTF-8, so a Cyrillic nickname converted with the
- * ANSI code page turns into question marks. Convert as UTF-8 and fall back to
- * ANSI only when the bytes are not valid UTF-8 at all (a name read out of a
- * mangled field), which keeps legacy readings readable instead of blank. */
-static void narrow_to_wide(const char* s, wchar_t* out, size_t cap) {
-    if (!out || !cap) return;
+/* Game strings are UTF-8; fall back to the ANSI page for the occasional
+ * legacy name so a bad byte sequence does not blank the caption. */
+static void narrow_to_wide(const char* s, wchar_t* out, int cap) {
+    int n;
+    if (!out || cap < 1) return;
     out[0] = 0;
-    if (!s || !s[0]) return;
-    if (!MultiByteToWideChar(CP_UTF8, 0, s, -1, out, (int)cap))
-        MultiByteToWideChar(CP_ACP, 0, s, -1, out, (int)cap);
+    if (!s || !*s) return;
+    n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, out, cap);
+    if (n <= 0)
+        MultiByteToWideChar(CP_ACP, 0, s, -1, out, cap);
+    out[cap - 1] = 0;
 }
 
-/* ---- in-process menu ----------------------------------------------------- */
-
-/* One table drives the panel: the row order is the enum, the row text is the
- * switch in menu_text, and the edit is the switch in menu_set. Rows of one page
- * are contiguous in the enum, which is what row_tab[] relies on: a page is a
- * first index plus a count, so adding a row means adding one entry to the enum,
- * one to row_tab, one case to menu_text and one to menu_set. */
-enum {
-    /* AIM */
-    M_RAGE,
-    M_AIM, M_AIMCAM, M_AIMKEY, M_VISIBLE, M_AIMFOV, M_AIMSMOOTH, M_AIMBONE,
-    M_AIMDIST, M_AIMFIRE,
-    M_HUMANIZE, M_HUMSTR, M_HUMSPD, M_BONERAND, M_BONEINT,
-    M_AA, M_AAMODE, M_AASPD, M_AARANGE, M_AAKEY,
-    M_TRIG, M_TRIGKEY, M_TRIGDELAY, M_TRIGFOV, M_TRIGHEAD,
-    M_NOSPREAD, M_NORECOIL, M_NCMODE, M_NCSTR,
-    /* VISUAL */
-    M_ESP, M_BOX, M_NAME, M_SKEL, M_HEALTH, M_DIST, M_MAXD, M_FOVC,
-    M_RADAR, M_RADRANGE, M_RADLOOT,
-    /* LOOT */
-    M_LOOT, M_LOOTNODE, M_CONT, M_DOOR, M_DROP, M_VEHSL, M_PRICE,
-    M_AUTOLOOT, M_ALLRANGE, M_ALLKEY,
-    /* SYSTEM */
-    M_MENUKEY, M_INKEY,
-    M_IGNDEAD, M_IGNPRONE, M_IGNPARTY, M_IGNCLAN, M_IGNCIV,
-    M_COUNT
-};
-
-enum { TAB_AIM, TAB_VIS, TAB_LOOT, TAB_SYS, TAB_COUNT };
-
-static const wchar_t* const tab_label[TAB_COUNT] = {
-    L"AIM", L"VISUALS", L"LOOT", L"SYSTEM"
-};
-
-static const unsigned char row_tab[M_COUNT] = {
-    TAB_AIM,                                                     /* rage */
-    TAB_AIM, TAB_AIM, TAB_AIM, TAB_AIM, TAB_AIM, TAB_AIM,       /* aim..smooth */
-    TAB_AIM, TAB_AIM, TAB_AIM,                                  /* bone, range, fire */
-    TAB_AIM, TAB_AIM, TAB_AIM, TAB_AIM, TAB_AIM,                /* humanize */
-    TAB_AIM, TAB_AIM, TAB_AIM, TAB_AIM, TAB_AIM,                /* anti-aim */
-    TAB_AIM, TAB_AIM, TAB_AIM, TAB_AIM, TAB_AIM,                /* trigger */
-    TAB_AIM, TAB_AIM, TAB_AIM, TAB_AIM,                         /* nospread/recoil */
-    TAB_VIS, TAB_VIS, TAB_VIS, TAB_VIS, TAB_VIS, TAB_VIS, TAB_VIS, TAB_VIS,
-    TAB_VIS, TAB_VIS, TAB_VIS,
-    TAB_LOOT, TAB_LOOT, TAB_LOOT, TAB_LOOT, TAB_LOOT, TAB_LOOT, TAB_LOOT,
-    TAB_LOOT, TAB_LOOT, TAB_LOOT,
-    TAB_SYS, TAB_SYS, TAB_SYS, TAB_SYS, TAB_SYS, TAB_SYS, TAB_SYS
-};
-
-static int tab_first(int tab) {
-    int i;
-    for (i = 0; i < M_COUNT; ++i)
-        if (row_tab[i] == tab) return i;
-    return 0;
-}
-
-static int tab_rows(int tab) {
-    int i, n = 0;
-    for (i = 0; i < M_COUNT; ++i)
-        if (row_tab[i] == tab) ++n;
-    return n;
-}
-
-static int tab_max_rows(void) {
-    int t, best = 1;
-    for (t = 0; t < TAB_COUNT; ++t) {
-        const int n = tab_rows(t);
-        if (n > best) best = n;
-    }
-    return best;
-}
-
-/* Toggle knob positions, animated toward the stored value so a click reads as
- * motion. Sized by the row enum, one slot per row. */
-static float g_menu_anim[M_COUNT];
-static DWORD g_menu_anim_last = 0;
-
-/* The page's first row index for the row the cursor sits on. */
-static int tab_row_at(int tab, int slot) {
-    const int n = tab_rows(tab);
-    if (slot < 0) slot = 0;
-    if (n > 0 && slot >= n) slot = n - 1;
-    return tab_first(tab) + slot;
-}
-
-static void text_in(const wchar_t* s, D2D1_RECT_F r, UINT32 argb, IDWriteTextFormat* f) {
-    if (!g_d2d_ctx || !g_brush || !f || !s || !*s) return;
+static void text_in(const wchar_t* s, D2D1_RECT_F r, UINT32 argb,
+                    IDWriteTextFormat* f) {
+    if (!s || !*s || !f || !g_d2d_ctx || !g_brush) return;
     g_brush->SetColor(col(argb, 1.0f));
     g_d2d_ctx->DrawText(s, (UINT32)wcslen(s), f, r, g_brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
 }
 
-/* ---- unified menu painting helpers ---------------------------------------
- * The panel is one window with a sidebar instead of a tab strip: rows, tabs,
- * toggles and the footer all share these primitives so the hit-test geometry
- * and the painted geometry cannot drift apart. */
-typedef struct { float x, y, w, h; } UI_RECT;
+/* Centred caption used by the radar and the fallback HUD path. The format
+ * already carries centre alignment, so the rectangle only supplies the box. */
+static void draw_text(const wchar_t* s, float cx, float y, float w, UINT32 argb) {
+    D2D1_RECT_F r;
+    if (!s || !*s || !g_fmt) return;
+    r.left = cx - w * 0.5f;
+    r.top = y;
+    r.right = cx + w * 0.5f;
+    r.bottom = y + 18.0f;
+    text_in(s, r, argb, g_fmt);
+}
 
-#define UI_BG        0xFA0A0E14u
-#define UI_SIDEBAR   0xFF0C1118u
-#define UI_CONTENT   0xFF0F151Du
-#define UI_LINE      0xFF1B2633u
-#define UI_LINE_SOFT 0xFF151E28u
-#define UI_TEXT      0xFFEAF1F9u
-#define UI_MUTED     0xFF7C8998u
-#define UI_DIM       0xFF5B6877u
-#define UI_ACCENT    0xFF5CC8FFu
-#define UI_ACCENT_D  0xFF2A7FA6u
-#define UI_GREEN     0xFF5BE3A6u
-#define UI_RED       0xFFFF6478u
-#define UI_HOVER     0xFF121B25u
-#define UI_SELECT    0xFF16212Du
+/* Menu palette slot as an opaque ARGB value. */
+static UINT32 slot_argb(int i) {
+    if (i < 0 || i >= BR_COLOR_COUNT) return 0xFFEBEBEBu;
+    return 0xFF000000u | ((UINT32)g_cfg.color[i][0] << 16) |
+           ((UINT32)g_cfg.color[i][1] << 8) | (UINT32)g_cfg.color[i][2];
+}
+
+/* Marker hue: relationship first, then role. Matches the radar legend so the
+ * box, the blip and the label always read as the same person. */
+static UINT32 color_for(const RR_PLAYER* p) {
+    if (!p) return slot_argb(0);
+    if (p->relationships & RR_REL_CLAN)   return 0xFFDA99FFu;
+    if (p->relationships & RR_REL_POLICE) return 0xFF56FFF6u;
+    if (p->relationships & RR_REL_PARTY)  return 0xFF9CDA72u;
+    switch (rr_role_category(p->role)) {
+    case RR_ROLE_COP:      return 0xFF5AAAFFu;
+    case RR_ROLE_ROBBER:   return 0xFFFF5656u;
+    case RR_ROLE_CIVILIAN: return 0xFF69E08Bu;
+    case RR_ROLE_PRISONER: return 0xFFFFA442u;
+    case RR_ROLE_NPC:      return 0xFFC29AFFu;
+    default:               return slot_argb(0);
+    }
+}
+
+/* ---- in-process menu ----------------------------------------------------- */
+
+/* Native port of menu.html. The design frame is the same 976x640 document:
+ * six-ring bevel, gradient strip, slim title bar, 84px icon rail, two-column
+ * panel grid, square checkboxes, inline-value sliders, combo boxes, key binds,
+ * colour swatches, status rows and the footer. Every coordinate below is a
+ * CSS pixel from that page; one scale transform maps the design space onto the
+ * swapchain, so painting and hit testing share the same numbers at any
+ * resolution. Pages taller than the viewport scroll with the wheel. */
+
+#define MENU_DW        976.0f
+#define MENU_DH        640.0f
+#define MENU_BODY_Y     38.0f
+#define MENU_BODY_BOT  613.0f
+#define MENU_RAIL_X      6.0f
+#define MENU_RAIL_W     84.0f
+#define MENU_MAIN_X     90.0f
+#define MENU_MAIN_W    880.0f
+#define MENU_CONTENT_X 101.0f
+/* 849 = 880 main width - 11px padding each side - 9px scrollbar gutter, the
+ * same content box the HTML grid gets from `scrollbar-gutter: stable`. */
+#define MENU_CONTENT_W 849.0f
+#define MENU_VIEW_TOP   47.0f
+#define MENU_VIEW_BOT  602.0f
+#define MENU_VIEW_H    555.0f
+#define MENU_GRID_GAP    8.0f
+#define MENU_PANEL_H2   23.0f
+#define MENU_ROW_H      21.0f
+
+#define UI_BG        0xFF171717u
+#define UI_SIDEBAR   0xFF0C0C0Cu
+#define UI_PANEL     0xFF171717u
+#define UI_LINE      0xFF282828u
+#define UI_LINE_SOFT 0xFF202020u
+#define UI_TEXT      0xFFCDCDCDu
+#define UI_MUTED     0xFF9D9D9Du
+#define UI_DIM       0xFF5A5A5Au
+#define UI_FAINT     0xFF3A3A3Au
+#define UI_ACCENT    0xFFA3D41Fu
+#define UI_ACCENT_D  0xFF7FA516u
+#define UI_SPECIAL   0xFFB6B665u
+#define UI_BLACK     0xFF0C0C0Cu
+#define UI_WARN      0xFFFFB020u
 
 static void ui_fill(float x, float y, float w, float h, UINT32 argb, float radius) {
     if (!g_d2d_ctx || !g_brush || w <= 0.0f || h <= 0.0f) return;
@@ -900,254 +1178,60 @@ static UINT32 ui_mix(UINT32 a, UINT32 b, float t) {
     return 0xFF000000u | ((UINT32)r << 16) | ((UINT32)g << 8) | (UINT32)bl;
 }
 
-static void ui_toggle(float x, float y, float w, float h, float t,
-                      UINT32 off, UINT32 on) {
-    ui_fill(x, y, w, h, ui_mix(off, on, t), h * 0.5f);
-    const float kd = h - 6.0f;
-    const float kx = x + 3.0f + t * (w - kd - 6.0f);
-    ui_fill(kx + 0.5f, y + 3.5f, kd, kd, 0x30000000u, kd * 0.5f);
-    ui_fill(kx, y + 3.0f, kd, kd, 0xFFF4F9FDu, kd * 0.5f);
+/* Subtle CSS gradients are drawn as a handful of bands; at these sizes the
+ * banding is invisible and it avoids creating a gradient brush per panel. */
+static void ui_vgrad(float x, float y, float w, float h, UINT32 top, UINT32 bottom) {
+    const int bands = 8;
+    int i;
+    for (i = 0; i < bands; ++i)
+        ui_fill(x, y + h * (float)i / (float)bands, w, h / (float)bands + 0.6f,
+                ui_mix(top, bottom, ((float)i + 0.5f) / (float)bands), 0.0f);
 }
 
-static void ui_chevron(float cx, float cy, int dir, UINT32 argb) {
-    const float d = (dir < 0) ? -1.0f : 1.0f;
-    ui_line(cx - 3.0f * d, cy - 4.0f, cx + 1.0f * d, cy, argb, 1.3f);
-    ui_line(cx + 1.0f * d, cy, cx - 3.0f * d, cy + 4.0f, argb, 1.3f);
+static float ui_text_w(const wchar_t* s, IDWriteTextFormat* f) {
+    IDWriteTextLayout* tl = NULL;
+    DWRITE_TEXT_METRICS m;
+    if (!s || !*s || !f || !g_dw) return 0.0f;
+    if (FAILED(g_dw->CreateTextLayout(s, (UINT32)wcslen(s), f, 4096.0f, 64.0f, &tl)) || !tl)
+        return 0.0f;
+    m = DWRITE_TEXT_METRICS();
+    tl->GetMetrics(&m);
+    tl->Release();
+    return m.width;
 }
 
-/* Which rows are switches, keybinds, choices or numbers. The row table stays
- * the single source of truth for order; these helpers only tell the painter
- * which control to draw on the right. */
-static int menu_toggle_value(int row) {
-    switch (row) {
-    case M_RAGE:     return g_cfg.rage;
-    case M_ESP:      return g_cfg.esp;
-    case M_BOX:      return g_cfg.boxes;
-    case M_NAME:     return g_cfg.names;
-    case M_SKEL:     return g_cfg.skeleton;
-    case M_HEALTH:   return g_cfg.health;
-    case M_DIST:     return g_cfg.distance;
-    case M_FOVC:     return g_cfg.fov_circle;
-    case M_AIM:      return g_cfg.aim;
-    case M_AIMCAM:   return g_cfg.aim_mode;
-    case M_VISIBLE:  return g_cfg.aim_los;
-    case M_AIMFIRE:  return g_cfg.aim_fire;
-    case M_HUMANIZE: return g_cfg.aim_humanize;
-    case M_BONERAND: return g_cfg.aim_bone_random;
-    case M_AA:       return g_cfg.aa;
-    case M_TRIG:     return g_cfg.trigger;
-    case M_TRIGHEAD: return g_cfg.trigger_head;
-    case M_NOSPREAD: return g_cfg.nospread;
-    case M_NORECOIL: return g_cfg.norecoil;
-    case M_RADAR:    return g_cfg.radar;
-    case M_RADLOOT:  return g_cfg.radar_loot;
-    case M_LOOT:     return g_cfg.loot;
-    case M_LOOTNODE: return g_cfg.loot_nodes;
-    case M_CONT:     return g_cfg.containers;
-    case M_DOOR:     return g_cfg.doors;
-    case M_DROP:     return g_cfg.dropped;
-    case M_VEHSL:    return g_cfg.vehicle_loot;
-    case M_PRICE:    return g_cfg.prices;
-    case M_AUTOLOOT: return g_cfg.autoloot;
-    case M_IGNDEAD:  return g_cfg.ign_dead;
-    case M_IGNPRONE: return g_cfg.ign_prone;
-    case M_IGNPARTY: return g_cfg.ign_party;
-    case M_IGNCLAN:  return g_cfg.ign_clan;
-    case M_IGNCIV:   return g_cfg.ign_civilian;
-    default:         return -1;
-    }
-}
-
-static int menu_rebind_id(int row) {
-    switch (row) {
-    case M_AIMKEY:   return 1;
-    case M_TRIGKEY:  return 2;
-    case M_ALLKEY:   return 3;
-    case M_AAKEY:    return 4;
-    case M_MENUKEY:  return 5;
-    case M_INKEY:    return 6;
-    default:         return 0;
-    }
-}
-
-typedef struct { int row, min, max, step; } MENU_NUM;
-static const MENU_NUM g_menu_nums[] = {
-    { M_MAXD,      10000, 200000, 10000 },
-    { M_AIMFOV,       10,    300,   10 },
-    { M_AIMSMOOTH,     1,    100,    1 },
-    { M_HUMSTR,        0,    100,    1 },
-    { M_HUMSPD,        1,    100,    1 },
-    { M_BONEINT,      50,   2000,   50 },
-    { M_AIMDIST,       0,   1000,   10 },
-    { M_AASPD,         1,    100,    5 },
-    { M_AARANGE,       1,     60,    1 },
-    { M_TRIGDELAY,     0,    300,   10 },
-    { M_TRIGFOV,       1,     80,    1 },
-    { M_NCSTR,         0,    200,   10 },
-    { M_RADRANGE,     25,    500,   10 },
-    { M_ALLRANGE,      2,     50,    1 },
-};
-
-static const MENU_NUM* menu_num(int row) {
-    for (unsigned i = 0; i < sizeof g_menu_nums / sizeof g_menu_nums[0]; ++i)
-        if (g_menu_nums[i].row == row) return &g_menu_nums[i];
-    return NULL;
-}
-
-static int menu_num_value(int row) {
-    switch (row) {
-    case M_MAXD:      return g_cfg.max_dist;
-    case M_AIMFOV:    return g_cfg.aim_fov;
-    case M_AIMSMOOTH: return g_cfg.aim_smooth;
-    case M_HUMSTR:    return g_cfg.aim_humanize_strength;
-    case M_HUMSPD:    return g_cfg.aim_humanize_speed;
-    case M_BONEINT:   return g_cfg.aim_bone_interval;
-    case M_AIMDIST:   return g_cfg.aim_dist;
-    case M_AASPD:     return g_cfg.aa_speed;
-    case M_AARANGE:   return g_cfg.aa_range;
-    case M_TRIGDELAY: return g_cfg.trigger_delay;
-    case M_TRIGFOV:   return g_cfg.trigger_fov;
-    case M_NCSTR:     return g_cfg.recoil_strength;
-    case M_RADRANGE:  return g_cfg.radar_range;
-    case M_ALLRANGE:  return g_cfg.autoloot_range;
-    default:          return 0;
-    }
-}
-
-static void menu_num_store(int row, int v) {
-    switch (row) {
-    case M_MAXD:      g_cfg.max_dist = v; break;
-    case M_AIMFOV:    g_cfg.aim_fov = v; break;
-    case M_AIMSMOOTH: g_cfg.aim_smooth = v; break;
-    case M_HUMSTR:    g_cfg.aim_humanize_strength = v; break;
-    case M_HUMSPD:    g_cfg.aim_humanize_speed = v; break;
-    case M_BONEINT:   g_cfg.aim_bone_interval = v; break;
-    case M_AIMDIST:   g_cfg.aim_dist = v; break;
-    case M_AASPD:     g_cfg.aa_speed = v; break;
-    case M_AARANGE:   g_cfg.aa_range = v; break;
-    case M_TRIGDELAY: g_cfg.trigger_delay = v; break;
-    case M_TRIGFOV:   g_cfg.trigger_fov = v; break;
-    case M_NCSTR:     g_cfg.recoil_strength = v; break;
-    case M_RADRANGE:  g_cfg.radar_range = v; break;
-    case M_ALLRANGE:  g_cfg.autoloot_range = v; break;
-    default: break;
-    }
-}
-
-static float menu_frac(int row) {
-    const MENU_NUM* n = menu_num(row);
-    if (!n) return -1.0f;
-    const int span = n->max - n->min;
-    if (span <= 0) return 0.0f;
-    float f = (float)(menu_num_value(row) - n->min) / (float)span;
-    if (f < 0.0f) f = 0.0f;
-    if (f > 1.0f) f = 1.0f;
-    return f;
-}
-
-/* Drag update: change the value but do not write the ini on every mouse move.
- * menu_tick saves once on release. */
-static void menu_apply_frac(int row, float f) {
-    const MENU_NUM* n = menu_num(row);
-    if (!n) return;
-    if (f < 0.0f) f = 0.0f;
-    if (f > 1.0f) f = 1.0f;
-    int v = n->min + (int)(f * (float)(n->max - n->min) + 0.5f);
-    v = n->min + ((v - n->min + n->step / 2) / n->step) * n->step;
-    if (v < n->min) v = n->min;
-    if (v > n->max) v = n->max;
-    menu_num_store(row, v);
-    cfg_apply();
-}
-
-/* A slightly brighter rule where a logical group starts. Rows stay contiguous,
- * so keyboard navigation and hit testing need no special cases. */
-static int menu_group_start(int row) {
-    switch (row) {
-    case M_RAGE: case M_HUMANIZE: case M_AA: case M_TRIG: case M_NOSPREAD:
-    case M_ESP: case M_RADAR:
-    case M_LOOT: case M_AUTOLOOT:
-    case M_MENUKEY: case M_IGNDEAD:
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-static const wchar_t* const tab_title[TAB_COUNT] = {
-    L"AIMBOT", L"VISUALS", L"LOOT", L"SYSTEM"
-};
-static const wchar_t* const tab_sub[TAB_COUNT] = {
-    L"target acquisition  /  smoothing  /  calibration",
-    L"player and world rendering",
-    L"item filters and automatic pickup",
-    L"input bindings and target filters"
-};
-
-static void menu_tab_icon(int tab, float x, float y, float s, UINT32 argb) {
-    const float cx = x + s * 0.5f, cy = y + s * 0.5f;
-    switch (tab) {
-    case TAB_AIM:
-        g_brush->SetColor(col(argb, 1.0f));
-        g_d2d_ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy),
-                                             s * 0.22f, s * 0.22f), g_brush, 1.2f);
-        ui_line(cx - s * 0.36f, cy, cx - s * 0.22f, cy, argb, 1.2f);
-        ui_line(cx + s * 0.22f, cy, cx + s * 0.36f, cy, argb, 1.2f);
-        ui_line(cx, cy - s * 0.36f, cx, cy - s * 0.22f, argb, 1.2f);
-        ui_line(cx, cy + s * 0.22f, cx, cy + s * 0.36f, argb, 1.2f);
-        break;
-    case TAB_VIS:
-        ui_line(x + 1.0f, cy, cx, y + 2.0f, argb, 1.2f);
-        ui_line(cx, y + 2.0f, x + s - 1.0f, cy, argb, 1.2f);
-        ui_line(x + s - 1.0f, cy, cx, y + s - 2.0f, argb, 1.2f);
-        ui_line(cx, y + s - 2.0f, x + 1.0f, cy, argb, 1.2f);
-        ui_fill(cx - 1.6f, cy - 1.6f, 3.2f, 3.2f, argb, 1.6f);
-        break;
-    case TAB_LOOT:
-        ui_stroke(x + 1.5f, y + 2.5f, s - 3.0f, s - 5.0f, argb, 1.2f, 1.5f);
-        ui_line(x + 2.0f, y + 3.0f, cx, cy, argb, 1.1f);
-        ui_line(x + s - 2.0f, y + 3.0f, cx, cy, argb, 1.1f);
-        break;
-    case TAB_SYS:
-        for (int i = 0; i < 3; ++i) {
-            const float yy = y + 3.0f + (float)i * (s - 6.0f) * 0.5f;
-            ui_line(x + 1.0f, yy, x + s - 1.0f, yy, argb, 1.1f);
-            const float kx = x + 3.5f + (i == 1 ? s * 0.5f : s * 0.22f);
-            ui_fill(kx - 1.6f, yy - 1.6f, 3.2f, 3.2f, argb, 1.6f);
+/* Height of a wrapped note. DirectWrite gives the real number once the device
+ * exists; the character estimate covers the frame before the first Present. */
+static float ui_note_h(const wchar_t* s, float w) {
+    IDWriteTextLayout* tl = NULL;
+    DWRITE_TEXT_METRICS m;
+    int n;
+    if (!s || !*s) return 0.0f;
+    n = (int)wcslen(s);
+    if (g_dw && g_fmt_note && w > 16.0f) {
+        if (SUCCEEDED(g_dw->CreateTextLayout(s, (UINT32)n, g_fmt_note, w, 2000.0f, &tl)) && tl) {
+            m = DWRITE_TEXT_METRICS();
+            tl->GetMetrics(&m);
+            tl->Release();
+            if (m.height > 0.0f) return m.height;
         }
-        break;
-    default: break;
+    }
+    {
+        const int per = (int)(w / 5.2f);
+        const int lines = (per > 0) ? (n + per - 1) / per : 1;
+        return (float)lines * 13.8f;
     }
 }
 
-static const wchar_t* aa_label(int mode) {
-    (void)mode;
-    return L"removed";
-}
-
-static const wchar_t* recoil_label(int mode) {
-    switch (mode) {
-    case 0:  return L"pattern";
-    case 1:  return L"camera";
-    case 2:  return L"both";
-    default: return L"pattern";
-    }
-}
-
-static const wchar_t* bone_label(int bone) {
-    switch (bone) {
-    case RR_AIM_HEAD: return L"head";
-    case RR_AIM_NECK: return L"neck";
-    case RR_AIM_CHEST: return L"chest";
-    case RR_AIM_PELVIS: return L"pelvis";
-    case RR_AIM_CLOSEST: return L"closest";
-    case RR_AIM_ARMS: return L"arms";
-    case RR_AIM_LEGS: return L"legs";
-    case RR_AIM_FACE: return L"face";
-    case RR_AIM_HANDS: return L"hands";
-    case RR_AIM_FEET: return L"feet";
-    default: return L"chest";
-    }
+static void ui_note_draw(const wchar_t* s, float x, float y, float w, float h) {
+    IDWriteTextLayout* tl = NULL;
+    if (!s || !*s || !g_fmt_note || !g_dw || !g_d2d_ctx || !g_brush) return;
+    if (FAILED(g_dw->CreateTextLayout(s, (UINT32)wcslen(s), g_fmt_note, w, h, &tl)) || !tl)
+        return;
+    g_brush->SetColor(col(0xFF6A6A6A, 1.0f));
+    g_d2d_ctx->DrawTextLayout(D2D1::Point2F(x, y), tl, g_brush,
+                              D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    tl->Release();
 }
 
 static const wchar_t* key_label(int vk, wchar_t* buf, size_t cap) {
@@ -1163,6 +1247,8 @@ static const wchar_t* key_label(int vk, wchar_t* buf, size_t cap) {
     case VK_MENU:      return L"alt";
     case VK_SPACE:     return L"space";
     case VK_TAB:       return L"tab";
+    case VK_RETURN:    return L"enter";
+    case VK_ESCAPE:    return L"escape";
     default: break;
     }
     if (vk >= VK_F1 && vk <= VK_F12) {
@@ -1181,425 +1267,625 @@ static const wchar_t* key_label(int vk, wchar_t* buf, size_t cap) {
     return buf;
 }
 
-static void menu_text(int row, wchar_t* label, wchar_t* value, size_t cap) {
-    wchar_t kb[32];
-    label[0] = value[0] = 0;
-#define MENU_ONOFF(v) _snwprintf_s(value, cap, _TRUNCATE, L"%s", (v) ? L"on" : L"off")
-    switch (row) {
-    case M_ESP:      _snwprintf_s(label, cap, _TRUNCATE, L"esp");      MENU_ONOFF(g_cfg.esp);      break;
-    case M_BOX:      _snwprintf_s(label, cap, _TRUNCATE, L"boxes");    MENU_ONOFF(g_cfg.boxes);    break;
-    case M_NAME:     _snwprintf_s(label, cap, _TRUNCATE, L"names");    MENU_ONOFF(g_cfg.names);    break;
-    case M_SKEL:     _snwprintf_s(label, cap, _TRUNCATE, L"skeleton"); MENU_ONOFF(g_cfg.skeleton); break;
-    case M_HEALTH:   _snwprintf_s(label, cap, _TRUNCATE, L"health");   MENU_ONOFF(g_cfg.health);   break;
-    case M_DIST:     _snwprintf_s(label, cap, _TRUNCATE, L"distance"); MENU_ONOFF(g_cfg.distance); break;
-    case M_MAXD:
-        _snwprintf_s(label, cap, _TRUNCATE, L"range");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%d m", g_cfg.max_dist / 100);
-        break;
-    case M_FOVC:     _snwprintf_s(label, cap, _TRUNCATE, L"fov circle"); MENU_ONOFF(g_cfg.fov_circle); break;
-    case M_RAGE:
-        _snwprintf_s(label, cap, _TRUNCATE, L"rage");
-        MENU_ONOFF(g_cfg.rage);
-        break;
-    case M_AIM:      _snwprintf_s(label, cap, _TRUNCATE, L"aim");      MENU_ONOFF(g_cfg.aim);      break;
-    case M_AIMCAM:   _snwprintf_s(label, cap, _TRUNCATE, L"camera aim"); MENU_ONOFF(g_cfg.aim_mode); break;
-    case M_AIMKEY:
-        _snwprintf_s(label, cap, _TRUNCATE, L"aim key");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%s",
-                     key_label(g_cfg.aim_key, kb, 32));
-        break;
-    case M_VISIBLE:  _snwprintf_s(label, cap, _TRUNCATE, L"visible only"); MENU_ONOFF(g_cfg.aim_los); break;
-    case M_AIMFOV:
-        _snwprintf_s(label, cap, _TRUNCATE, L"aim fov");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%d px", g_cfg.aim_fov);
-        break;
-    case M_AIMSMOOTH:
-        _snwprintf_s(label, cap, _TRUNCATE, L"smoothing");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%d", g_cfg.aim_smooth);
-        break;
-    case M_AIMBONE:
-        _snwprintf_s(label, cap, _TRUNCATE, L"aim bone");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%s", bone_label(g_cfg.aim_bone));
-        break;
-    case M_AIMDIST:
-        _snwprintf_s(label, cap, _TRUNCATE, L"aim range");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%d m", g_cfg.aim_dist);
-        break;
-    case M_AIMFIRE:  _snwprintf_s(label, cap, _TRUNCATE, L"fire only"); MENU_ONOFF(g_cfg.aim_fire); break;
-    case M_HUMANIZE: _snwprintf_s(label, cap, _TRUNCATE, L"humanize"); MENU_ONOFF(g_cfg.aim_humanize); break;
-    case M_HUMSTR:
-        _snwprintf_s(label, cap, _TRUNCATE, L"humanize str");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%d%%", g_cfg.aim_humanize_strength);
-        break;
-    case M_HUMSPD:
-        _snwprintf_s(label, cap, _TRUNCATE, L"humanize spd");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%d%%", g_cfg.aim_humanize_speed);
-        break;
-    case M_BONERAND: _snwprintf_s(label, cap, _TRUNCATE, L"random bones"); MENU_ONOFF(g_cfg.aim_bone_random); break;
-    case M_BONEINT:
-        _snwprintf_s(label, cap, _TRUNCATE, L"bone interval");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%d ms", g_cfg.aim_bone_interval);
-        break;
-    case M_AA:       _snwprintf_s(label, cap, _TRUNCATE, L"anti-aim");   MENU_ONOFF(g_cfg.aa); break;
-    case M_AAMODE:
-        _snwprintf_s(label, cap, _TRUNCATE, L"aa mode");
-        _snwprintf_s(value, cap, _TRUNCATE, L"removed");
-        break;
-    case M_AASPD:
-        _snwprintf_s(label, cap, _TRUNCATE, L"aa speed");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%d", g_cfg.aa_speed);
-        break;
-    case M_AARANGE:
-        _snwprintf_s(label, cap, _TRUNCATE, L"aa range");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%d", g_cfg.aa_range);
-        break;
-    case M_AAKEY:
-        _snwprintf_s(label, cap, _TRUNCATE, L"aa key");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%s",
-                     g_cfg.aa_key ? key_label(g_cfg.aa_key, kb, 32) : L"always");
-        break;
-    case M_TRIG:     _snwprintf_s(label, cap, _TRUNCATE, L"trigger");  MENU_ONOFF(g_cfg.trigger);  break;
-    case M_TRIGKEY:
-        _snwprintf_s(label, cap, _TRUNCATE, L"trigger key");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%s",
-                     key_label(g_cfg.trigger_key, kb, 32));
-        break;
-    case M_TRIGDELAY:
-        _snwprintf_s(label, cap, _TRUNCATE, L"trig delay");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%d ms", g_cfg.trigger_delay);
-        break;
-    case M_TRIGFOV:
-        _snwprintf_s(label, cap, _TRUNCATE, L"trig fov");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%d px", g_cfg.trigger_fov);
-        break;
-    case M_TRIGHEAD: _snwprintf_s(label, cap, _TRUNCATE, L"head only"); MENU_ONOFF(g_cfg.trigger_head); break;
-    case M_NOSPREAD: _snwprintf_s(label, cap, _TRUNCATE, L"nospread"); MENU_ONOFF(g_cfg.nospread); break;
-    case M_NORECOIL: _snwprintf_s(label, cap, _TRUNCATE, L"norecoil"); MENU_ONOFF(g_cfg.norecoil); break;
-    case M_NCMODE:
-        _snwprintf_s(label, cap, _TRUNCATE, L"recoil mode");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%s", recoil_label(g_cfg.recoil_mode));
-        break;
-    case M_NCSTR:
-        _snwprintf_s(label, cap, _TRUNCATE, L"recoil power");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%d", g_cfg.recoil_strength);
-        break;
-    case M_RADAR:    _snwprintf_s(label, cap, _TRUNCATE, L"radar");      MENU_ONOFF(g_cfg.radar);      break;
-    case M_RADRANGE:
-        _snwprintf_s(label, cap, _TRUNCATE, L"radar range");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%d m", g_cfg.radar_range);
-        break;
-    case M_RADLOOT:  _snwprintf_s(label, cap, _TRUNCATE, L"radar loot"); MENU_ONOFF(g_cfg.radar_loot); break;
-    case M_LOOT:     _snwprintf_s(label, cap, _TRUNCATE, L"loot items"); MENU_ONOFF(g_cfg.loot);       break;
-    case M_LOOTNODE: _snwprintf_s(label, cap, _TRUNCATE, L"cash / nodes"); MENU_ONOFF(g_cfg.loot_nodes); break;
-    case M_CONT:     _snwprintf_s(label, cap, _TRUNCATE, L"containers"); MENU_ONOFF(g_cfg.containers);  break;
-    case M_DOOR:     _snwprintf_s(label, cap, _TRUNCATE, L"doors");      MENU_ONOFF(g_cfg.doors);       break;
-    case M_DROP:     _snwprintf_s(label, cap, _TRUNCATE, L"dropped loot"); MENU_ONOFF(g_cfg.dropped);   break;
-    case M_VEHSL:    _snwprintf_s(label, cap, _TRUNCATE, L"vehicle loot"); MENU_ONOFF(g_cfg.vehicle_loot); break;
-    case M_PRICE:    _snwprintf_s(label, cap, _TRUNCATE, L"loot price"); MENU_ONOFF(g_cfg.prices);      break;
-    case M_AUTOLOOT: _snwprintf_s(label, cap, _TRUNCATE, L"auto loot");  MENU_ONOFF(g_cfg.autoloot);    break;
-    case M_ALLRANGE:
-        _snwprintf_s(label, cap, _TRUNCATE, L"loot range");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%d m", g_cfg.autoloot_range);
-        break;
-    case M_ALLKEY:
-        _snwprintf_s(label, cap, _TRUNCATE, L"interact key");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%s",
-                     key_label(g_cfg.autoloot_key, kb, 32));
-        break;
-    case M_MENUKEY:
-        _snwprintf_s(label, cap, _TRUNCATE, L"menu key");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%s",
-                     key_label(g_cfg.menu_key, kb, 32));
-        break;
-    case M_INKEY:
-        _snwprintf_s(label, cap, _TRUNCATE, L"insert key");
-        _snwprintf_s(value, cap, _TRUNCATE, L"%s",
-                     key_label(g_cfg.insert_key, kb, 32));
-        break;
-    case M_IGNDEAD:  _snwprintf_s(label, cap, _TRUNCATE, L"ignore dead");  MENU_ONOFF(g_cfg.ign_dead);  break;
-    case M_IGNPRONE: _snwprintf_s(label, cap, _TRUNCATE, L"ignore prone"); MENU_ONOFF(g_cfg.ign_prone); break;
-    case M_IGNPARTY: _snwprintf_s(label, cap, _TRUNCATE, L"ignore party"); MENU_ONOFF(g_cfg.ign_party); break;
-    case M_IGNCLAN:  _snwprintf_s(label, cap, _TRUNCATE, L"ignore clan");  MENU_ONOFF(g_cfg.ign_clan);  break;
-    case M_IGNCIV:   _snwprintf_s(label, cap, _TRUNCATE, L"ignore civilian"); MENU_ONOFF(g_cfg.ign_civilian); break;
-    default: break;
-    }
-#undef MENU_ONOFF
-}
+static const wchar_t* const g_bone_names[RR_AIM_GROUP_COUNT] = {
+    L"Head", L"Neck & shoulders", L"Chest & spine", L"Pelvis & hips",
+    L"Closest body joint", L"Arms", L"Legs", L"Face",
+    L"Hands & fingers", L"Feet & toes"
+};
 
-static void menu_save(void) {
-    cfg_apply();
-    cfg_save();
-}
+static const wchar_t* const g_price_names[3] = {
+    L"NPC sale price", L"Base price", L"NPC + base price"
+};
 
-static void menu_set(int row, int dir, int act) {
-    int toggle = act || dir != 0;
-    switch (row) {
-    case M_RAGE:     if (toggle) g_cfg.rage = !g_cfg.rage; break;
-    case M_ESP:      if (toggle) g_cfg.esp = !g_cfg.esp; break;
-    case M_BOX:      if (toggle) g_cfg.boxes = !g_cfg.boxes; break;
-    case M_NAME:     if (toggle) g_cfg.names = !g_cfg.names; break;
-    case M_SKEL:     if (toggle) g_cfg.skeleton = !g_cfg.skeleton; break;
-    case M_HEALTH:   if (toggle) g_cfg.health = !g_cfg.health; break;
-    case M_DIST:     if (toggle) g_cfg.distance = !g_cfg.distance; break;
-    case M_MAXD:
-        if (dir) {
-            g_cfg.max_dist += dir * 10000;
-            if (g_cfg.max_dist < 10000) g_cfg.max_dist = 10000;
-            if (g_cfg.max_dist > 200000) g_cfg.max_dist = 200000;
-        }
-        break;
-    case M_AIM:      if (toggle) g_cfg.aim = !g_cfg.aim; break;
-    case M_AIMCAM:   if (toggle) g_cfg.aim_mode = !g_cfg.aim_mode; break;
-    case M_VISIBLE:  if (toggle) g_cfg.aim_los = !g_cfg.aim_los; break;
-    case M_AIMKEY:   if (act) { g_menu_rebind = 1; g_menu_rebind_at = GetTickCount(); return; } break;
-    case M_AIMFOV:
-        if (dir) {
-            g_cfg.aim_fov += dir * 10;
-            if (g_cfg.aim_fov < 10) g_cfg.aim_fov = 10;
-            if (g_cfg.aim_fov > 300) g_cfg.aim_fov = 300;
-        }
-        break;
-    case M_AIMSMOOTH:
-        if (dir) {
-            g_cfg.aim_smooth += dir;
-            if (g_cfg.aim_smooth < 1) g_cfg.aim_smooth = 1;
-            if (g_cfg.aim_smooth > 100) g_cfg.aim_smooth = 100;
-        }
-        break;
-    case M_HUMSTR:
-        if (dir) {
-            g_cfg.aim_humanize_strength += dir;
-            if (g_cfg.aim_humanize_strength < 0) g_cfg.aim_humanize_strength = 0;
-            if (g_cfg.aim_humanize_strength > 100) g_cfg.aim_humanize_strength = 100;
-        }
-        break;
-    case M_HUMSPD:
-        if (dir) {
-            g_cfg.aim_humanize_speed += dir;
-            if (g_cfg.aim_humanize_speed < 1) g_cfg.aim_humanize_speed = 1;
-            if (g_cfg.aim_humanize_speed > 100) g_cfg.aim_humanize_speed = 100;
-        }
-        break;
-    case M_BONEINT:
-        if (dir) {
-            g_cfg.aim_bone_interval += dir * 50;
-            if (g_cfg.aim_bone_interval < 50) g_cfg.aim_bone_interval = 50;
-            if (g_cfg.aim_bone_interval > 2000) g_cfg.aim_bone_interval = 2000;
-        }
-        break;
-    case M_AIMBONE:
-        if (dir)
-            g_cfg.aim_bone = (g_cfg.aim_bone + dir + RR_AIM_GROUP_COUNT) % RR_AIM_GROUP_COUNT;
-        break;
-    case M_AIMDIST:
-        if (dir) {
-            g_cfg.aim_dist += dir * 10;
-            if (g_cfg.aim_dist < 0) g_cfg.aim_dist = 0;
-            if (g_cfg.aim_dist > 1000) g_cfg.aim_dist = 1000;
-        }
-        break;
-    case M_AIMFIRE:  if (toggle) g_cfg.aim_fire = !g_cfg.aim_fire; break;
-    case M_HUMANIZE: if (toggle) g_cfg.aim_humanize = !g_cfg.aim_humanize; break;
-    case M_BONERAND: if (toggle) g_cfg.aim_bone_random = !g_cfg.aim_bone_random; break;
-    case M_AA:       if (toggle) g_cfg.aa = !g_cfg.aa; break;
-    case M_AAMODE:
-        if (dir || act)
-            g_cfg.aa_mode = RR_ANTIAIM_STATIC;
-        break;
-    case M_AASPD:
-        if (dir) {
-            g_cfg.aa_speed += dir * 5;
-            if (g_cfg.aa_speed < 1) g_cfg.aa_speed = 1;
-            if (g_cfg.aa_speed > 100) g_cfg.aa_speed = 100;
-        }
-        break;
-    case M_AARANGE:
-        if (dir) {
-            g_cfg.aa_range += dir;
-            if (g_cfg.aa_range < 1) g_cfg.aa_range = 1;
-            if (g_cfg.aa_range > 60) g_cfg.aa_range = 60;
-        }
-        break;
-    case M_AAKEY:    if (act) { g_menu_rebind = 4; g_menu_rebind_at = GetTickCount(); return; } break;
-    case M_TRIG:     if (toggle) g_cfg.trigger = !g_cfg.trigger; break;
-    case M_TRIGKEY:  if (act) { g_menu_rebind = 2; g_menu_rebind_at = GetTickCount(); return; } break;
-    case M_TRIGDELAY:
-        if (dir) {
-            g_cfg.trigger_delay += dir * 10;
-            if (g_cfg.trigger_delay < 0) g_cfg.trigger_delay = 0;
-            if (g_cfg.trigger_delay > 300) g_cfg.trigger_delay = 300;
-        }
-        break;
-    case M_TRIGFOV:
-        if (dir) {
-            g_cfg.trigger_fov += dir;
-            if (g_cfg.trigger_fov < 1) g_cfg.trigger_fov = 1;
-            if (g_cfg.trigger_fov > 80) g_cfg.trigger_fov = 80;
-        }
-        break;
-    case M_TRIGHEAD: if (toggle) g_cfg.trigger_head = !g_cfg.trigger_head; break;
-    case M_NOSPREAD: if (toggle) g_cfg.nospread = !g_cfg.nospread; break;
-    case M_NORECOIL: if (toggle) g_cfg.norecoil = !g_cfg.norecoil; break;
-    case M_NCMODE:
-        if (dir || act)
-            g_cfg.recoil_mode = (g_cfg.recoil_mode + (dir ? dir : 1) + 3) % 3;
-        break;
-    case M_NCSTR:
-        if (dir) {
-            g_cfg.recoil_strength += dir * 10;
-            if (g_cfg.recoil_strength < 0) g_cfg.recoil_strength = 0;
-            if (g_cfg.recoil_strength > 200) g_cfg.recoil_strength = 200;
-        }
-        break;
-    case M_RADAR:    if (toggle) g_cfg.radar = !g_cfg.radar; break;
-    case M_RADRANGE:
-        if (dir) {
-            g_cfg.radar_range += dir * 10;
-            if (g_cfg.radar_range < 25) g_cfg.radar_range = 25;
-            if (g_cfg.radar_range > 500) g_cfg.radar_range = 500;
-        }
-        break;
-    case M_RADLOOT:  if (toggle) g_cfg.radar_loot = !g_cfg.radar_loot; break;
-    case M_LOOT:     if (toggle) g_cfg.loot = !g_cfg.loot; break;
-    case M_LOOTNODE: if (toggle) g_cfg.loot_nodes = !g_cfg.loot_nodes; break;
-    case M_CONT:     if (toggle) g_cfg.containers = !g_cfg.containers; break;
-    case M_DOOR:     if (toggle) g_cfg.doors = !g_cfg.doors; break;
-    case M_DROP:     if (toggle) g_cfg.dropped = !g_cfg.dropped; break;
-    case M_VEHSL:    if (toggle) g_cfg.vehicle_loot = !g_cfg.vehicle_loot; break;
-    case M_PRICE:    if (toggle) g_cfg.prices = !g_cfg.prices; break;
-    case M_AUTOLOOT: if (toggle) g_cfg.autoloot = !g_cfg.autoloot; break;
-    case M_ALLRANGE:
-        if (dir) {
-            g_cfg.autoloot_range += dir;
-            if (g_cfg.autoloot_range < 2) g_cfg.autoloot_range = 2;
-            if (g_cfg.autoloot_range > 50) g_cfg.autoloot_range = 50;
-        }
-        break;
-    case M_ALLKEY:   if (act) { g_menu_rebind = 3; g_menu_rebind_at = GetTickCount(); return; } break;
-    case M_FOVC:     if (toggle) g_cfg.fov_circle = !g_cfg.fov_circle; break;
-    case M_MENUKEY:  if (act) { g_menu_rebind = 5; g_menu_rebind_at = GetTickCount(); return; } break;
-    case M_INKEY:    if (act) { g_menu_rebind = 6; g_menu_rebind_at = GetTickCount(); return; } break;
-    case M_IGNDEAD:  if (toggle) g_cfg.ign_dead  = !g_cfg.ign_dead;  break;
-    case M_IGNPRONE: if (toggle) g_cfg.ign_prone = !g_cfg.ign_prone; break;
-    case M_IGNPARTY: if (toggle) g_cfg.ign_party = !g_cfg.ign_party; break;
-    case M_IGNCLAN:  if (toggle) g_cfg.ign_clan  = !g_cfg.ign_clan;  break;
-    case M_IGNCIV:   if (toggle) g_cfg.ign_civilian = !g_cfg.ign_civilian; break;
-    default: return;
-    }
-    menu_save();
-    if (row == M_IGNDEAD || row == M_IGNPRONE || row == M_IGNPARTY ||
-        row == M_IGNCLAN || row == M_IGNCIV) {
-        const int allowed = RR_REL_POLICE |
-            (g_cfg.ign_clan ? 0 : RR_REL_CLAN) |
-            (g_cfg.ign_party ? 0 : RR_REL_PARTY);
-        ilog("cfg: ignore dead=%d prone=%d party=%d clan=%d civilian=%d targets=0x%X",
-             g_cfg.ign_dead, g_cfg.ign_prone, g_cfg.ign_party, g_cfg.ign_clan,
-             g_cfg.ign_civilian, allowed);
-    }
-}
+static const wchar_t* const g_page_title[6] = {
+    L"PLAYERS", L"LABELS", L"LOOT", L"AIM", L"RADAR", L"COLORS"
+};
 
-/* Keys are polled, not hooked: a low-level hook would fight the game's input
- * and the anti-cheat's own hooks. The repeat timer makes an arrow key behave
- * like a keyboard rather than a once-per-press button. */
-typedef struct { int held; DWORD next; } KEYREP;
+static const wchar_t* const g_page_sub[6] = {
+    L"What the overlay draws around other characters, and how it decides who counts as friendly.",
+    L"Text attached to each marker. Every line costs vertical space, so enable only what you read mid-fight.",
+    L"World items, containers and nodes, filtered by rarity.",
+    L"Moves the mouse toward a joint inside the FOV circle, using the same camera as the ESP.",
+    L"A top-down plot centred on you. The top of the circle is where you are looking.",
+    L"Marker palette. Role colours follow the character's role; the slots below are the shared ones."
+};
 
-static int key_rep(int vk, KEYREP* st) {
-    DWORD now = GetTickCount();
-    if (GetAsyncKeyState(vk) & 0x8000) {
-        if (!st->held) { st->held = 1; st->next = now + 320; return 1; }
-        if ((long)(now - st->next) >= 0) { st->next = now + 90; return 1; }
-        return 0;
-    }
-    st->held = 0;
-    return 0;
-}
+/* ---- widget records and layout ------------------------------------------- */
 
-/* ---- panel geometry and pointer ------------------------------------------ */
+enum {
+    HIT_TOGGLE = 1, HIT_SLIDER, HIT_COMBO, HIT_KEY, HIT_SWATCH,
+    HIT_TAB, HIT_SAVE, HIT_LOAD, HIT_CLOSE
+};
 
-/* One geometry function for painting and for hit testing: a panel that answers
- * a pointer has to be laid out from the numbers it was painted with, or the
- * click lands a row off at a different resolution. The window is centred; the
- * sidebar width is fixed and the row shrinks on a short viewport so the whole
- * page always fits. */
 typedef struct {
-    float x, y, w, h;          /* window */
-    float side;                /* sidebar width */
-    float pad;                 /* content padding */
-    float row, rows;           /* row height and count */
-    float head, foot;          /* content header and footer heights */
-    float content_x, content_w;
-    float row_top;
-} MENU_GEO;
+    int kind;
+    float x, y, w, h;
+    int* value;
+    int invert;
+    int lo, hi, step, mul;
+    const wchar_t* unit;
+    const wchar_t* const* items;
+    int count;
+    int index;
+    int rebind;
+    float track_x, track_w;
+} MENU_HIT;
 
-#define MENU_W      780.0f
-#define MENU_SIDE   188.0f
-#define MENU_HEAD    78.0f
-#define MENU_FOOT    44.0f
-#define MENU_PAD     22.0f
-#define MENU_CTL_W  176.0f
-#define MENU_TAB_H   42.0f
-#define MENU_TAB_TOP 84.0f   /* first tab; the strip above it drags the window */
+#define MENU_MAX_HITS 160
+static MENU_HIT g_hits[MENU_MAX_HITS];
+static int g_hit_count;
 
-static MENU_GEO menu_geo(float vw, float vh) {
-    MENU_GEO g;
-    int n = tab_rows(g_menu_tab);
-    if (n < 1) n = 1;
-    g.pad = MENU_PAD;
-    g.side = MENU_SIDE;
-    g.head = MENU_HEAD;
-    g.foot = MENU_FOOT;
-    g.rows = (float)n;
-    g.w = MENU_W;
-    if (g.w > vw - 48.0f) g.w = vw - 48.0f;
-    if (g.w < 560.0f) g.w = 560.0f;
-    if (g.side > g.w * 0.32f) g.side = g.w * 0.32f;
-    g.row = 31.0f;
-    {
-        const float margin = (vh > 240.0f) ? 36.0f : 8.0f;
-        const float avail = vh - margin * 2.0f - g.head - g.foot;
-        const float fit = avail / g.rows;
-        if (fit < g.row) g.row = fit;
+typedef struct {
+    int page;
+    int draw;
+    int record;
+    float scroll;
+    float col_x[2], col_y[2], col_w;
+    float px, py, pw;
+    float bx, bw;
+    float cy;
+    float chip_x, chip_y;
+} MENU_LAYOUT;
+
+static MENU_HIT* menu_hit_add(int kind, float x, float y, float w, float h) {
+    MENU_HIT* hit;
+    if (g_hit_count >= MENU_MAX_HITS) return NULL;
+    hit = &g_hits[g_hit_count++];
+    memset(hit, 0, sizeof *hit);
+    hit->kind = kind;
+    hit->x = x;
+    hit->y = y;
+    hit->w = w;
+    hit->h = h;
+    return hit;
+}
+
+static int point_in(float x, float y, float rx, float ry, float rw, float rh) {
+    return x >= rx && x <= rx + rw && y >= ry && y <= ry + rh;
+}
+
+static void draw_checkbox(float x, float y, int on, int hot) {
+    const UINT32 top = on ? 0xFFB6E62Au : (hot ? 0xFF555555u : 0xFF4D4D4Du);
+    const UINT32 bot = on ? 0xFF7FA516u : (hot ? 0xFF373737u : 0xFF2F2F2Fu);
+    ui_vgrad(x, y, 9.0f, 9.0f, top, bot);
+    ui_stroke(x + 0.5f, y + 0.5f, 8.0f, 8.0f, UI_BLACK, 1.0f, 0.0f);
+}
+
+static void draw_tri_down(float cx, float cy, UINT32 argb) {
+    ui_line(cx - 3.0f, cy - 2.0f, cx + 3.0f, cy - 2.0f, argb, 1.2f);
+    ui_line(cx - 2.5f, cy - 1.0f, cx + 2.5f, cy - 1.0f, argb, 1.2f);
+    ui_line(cx - 2.0f, cy, cx + 2.0f, cy, argb, 1.2f);
+    ui_line(cx - 1.5f, cy + 1.0f, cx + 1.5f, cy + 1.0f, argb, 1.2f);
+    ui_line(cx - 1.0f, cy + 2.0f, cx + 1.0f, cy + 2.0f, argb, 1.2f);
+}
+
+static void row_toggle(MENU_LAYOUT* l, const wchar_t* label, int* value,
+                       int invert, int special) {
+    const float x = l->bx, y = l->cy, w = l->bw, h = MENU_ROW_H;
+    const int on = ((*value != 0) ^ (invert != 0)) ? 1 : 0;
+    if (l->draw) {
+        draw_checkbox(x, y + (h - 9.0f) * 0.5f, on, 0);
+        ui_text(label, x + 16.0f, y, w - 16.0f, h,
+                special ? UI_SPECIAL : UI_TEXT, g_fmt_ui);
     }
-    if (g.row < 20.0f) g.row = 20.0f;
-    g.h = g.head + g.rows * g.row + g.foot;
-    /* A dragged position is kept in surface pixels. Clamp only for painting
-     * and hit testing, so shrinking the window for a moment does not overwrite
-     * the place the player chose. */
+    if (l->record) {
+        MENU_HIT* hit = menu_hit_add(HIT_TOGGLE, x, y, w, h);
+        if (hit) {
+            hit->value = value;
+            hit->invert = invert;
+        }
+    }
+    l->cy += h;
+}
+
+static void row_slider(MENU_LAYOUT* l, const wchar_t* label, int* value,
+                       int lo, int hi, int step, int mul, const wchar_t* unit) {
+    const float x = l->bx, y = l->cy, w = l->bw;
+    const float bar_y = y + 20.0f, bar_h = 11.0f;
+    const int stored = *value;
+    int shown = mul > 1 ? stored / mul : stored;
+    float frac;
+    wchar_t out[32];
+
+    if (shown < lo) shown = lo;
+    if (shown > hi) shown = hi;
+    frac = (hi > lo) ? (float)(shown - lo) / (float)(hi - lo) : 0.0f;
+    _snwprintf_s(out, 32, _TRUNCATE, L"%d%s", shown, unit ? unit : L"");
+
+    if (l->draw) {
+        ui_text(label, x, y + 2.0f, w, 15.0f, UI_TEXT, g_fmt_ui);
+        ui_vgrad(x, bar_y, w, bar_h, 0xFF484848u, 0xFF343434u);
+        if (frac > 0.0f)
+            ui_fill(x + 1.0f, bar_y + 1.0f, (w - 2.0f) * frac, bar_h - 2.0f,
+                    UI_ACCENT, 0.0f);
+        ui_stroke(x + 0.5f, bar_y + 0.5f, w - 1.0f, bar_h - 1.0f,
+                  UI_BLACK, 1.0f, 0.0f);
+        ui_text(out, x + w - 62.0f, bar_y + 1.0f, 56.0f, bar_h - 1.0f,
+                0xFF000000u, g_fmt_uiv);
+        ui_text(out, x + w - 62.0f, bar_y, 56.0f, bar_h - 1.0f,
+                0xFFFFFFFFu, g_fmt_uiv);
+    }
+    if (l->record) {
+        MENU_HIT* hit = menu_hit_add(HIT_SLIDER, x, bar_y, w, bar_h);
+        if (hit) {
+            hit->value = value;
+            hit->lo = lo;
+            hit->hi = hi;
+            hit->step = step > 0 ? step : 1;
+            hit->mul = mul > 0 ? mul : 1;
+            hit->unit = unit;
+            hit->track_x = x;
+            hit->track_w = w;
+        }
+    }
+    l->cy += 35.0f;
+}
+
+static void row_combo(MENU_LAYOUT* l, const wchar_t* label, int* value,
+                      const wchar_t* const* items, int count) {
+    const float x = l->bx, y = l->cy, w = l->bw;
+    const float cy = y + 20.0f, ch = 21.0f;
+    int selected = *value;
+    if (selected < 0 || selected >= count) selected = 0;
+    if (l->draw) {
+        ui_text(label, x, y + 2.0f, w, 15.0f, UI_TEXT, g_fmt_ui);
+        ui_vgrad(x, cy, w, ch, 0xFF242424u, 0xFF1E1E1Eu);
+        ui_stroke(x + 0.5f, cy + 0.5f, w - 1.0f, ch - 1.0f, UI_BLACK, 1.0f, 0.0f);
+        ui_text(items[selected], x + 6.0f, cy, w - 26.0f, ch, UI_MUTED, g_fmt_combo);
+        draw_tri_down(x + w - 10.0f, cy + ch * 0.5f, UI_MUTED);
+    }
+    if (l->record) {
+        MENU_HIT* hit = menu_hit_add(HIT_COMBO, x, cy, w, ch);
+        if (hit) {
+            hit->value = value;
+            hit->items = items;
+            hit->count = count;
+        }
+    }
+    l->cy += 45.0f;
+}
+
+static void row_key(MENU_LAYOUT* l, const wchar_t* label, int* value, int rebind) {
+    const float x = l->bx, y = l->cy, w = l->bw;
+    const float kw = 96.0f, kh = 21.0f;
+    const float kx = x + w - kw;
+    const int armed = (g_menu_rebind == rebind);
+    wchar_t kb[32];
+    if (l->draw) {
+        ui_text(label, x, y, w - kw - 10.0f, 27.0f, UI_TEXT, g_fmt_ui);
+        ui_vgrad(kx, y + 3.0f, kw, kh, armed ? 0xFF1A1C12u : 0xFF242424u,
+                 armed ? 0xFF16180Fu : 0xFF1E1E1Eu);
+        ui_stroke(kx + 0.5f, y + 3.5f, kw - 1.0f, kh - 1.0f,
+                  armed ? 0xFF33440Au : UI_BLACK, 1.0f, 0.0f);
+        ui_text(armed ? L"press key" : key_label(*value, kb, 32),
+                kx, y + 3.0f, kw, kh, armed ? UI_ACCENT : UI_TEXT, g_fmt_bind);
+    }
+    if (l->record) {
+        MENU_HIT* hit = menu_hit_add(HIT_KEY, kx, y + 3.0f, kw, kh);
+        if (hit) {
+            hit->value = value;
+            hit->rebind = rebind;
+        }
+    }
+    l->cy += 27.0f;
+}
+
+static void row_swatch(MENU_LAYOUT* l, const wchar_t* label, int index) {
+    const float x = l->bx, y = l->cy, w = l->bw, h = 26.0f;
+    const float sx = x + w - 26.0f, sy = y + (h - 17.0f) * 0.5f;
+    unsigned char* c = g_cfg.color[index];
+    wchar_t hex[16];
+    if (l->draw) {
+        ui_text(label, x, y, w - 34.0f, 15.0f, UI_TEXT, g_fmt_ui);
+        _snwprintf_s(hex, 16, _TRUNCATE, L"#%02X%02X%02X", c[0], c[1], c[2]);
+        ui_text(hex, x, y + 12.0f, w - 34.0f, 12.0f, UI_FAINT, g_fmt_hex);
+        ui_fill(sx + 1.0f, sy + 1.0f, 24.0f, 15.0f,
+                0xFF000000u | ((UINT32)c[0] << 16) | ((UINT32)c[1] << 8) | c[2], 0.0f);
+        ui_stroke(sx + 0.5f, sy + 0.5f, 25.0f, 16.0f, UI_BLACK, 1.0f, 0.0f);
+    }
+    if (l->record) {
+        MENU_HIT* hit = menu_hit_add(HIT_SWATCH, x, y, w, h);
+        if (hit) hit->index = index;
+    }
+    l->cy += h;
+}
+
+static void chips_begin(MENU_LAYOUT* l) {
+    l->chip_x = l->bx;
+    l->chip_y = l->cy;
+}
+
+static void row_chip(MENU_LAYOUT* l, const wchar_t* label, int* value, int invert) {
+    const float gap_x = 11.0f;
+    const float tw = ui_text_w(label, g_fmt_ui);
+    const float w = 15.0f + (tw > 8.0f ? tw : 40.0f);
+    const float h = 15.0f;
+    const int on = ((*value != 0) ^ (invert != 0)) ? 1 : 0;
+    if (l->chip_x > l->bx && l->chip_x + w > l->bx + l->bw) {
+        l->chip_x = l->bx;
+        l->chip_y += h + 4.0f;
+    }
+    if (l->draw) {
+        draw_checkbox(l->chip_x, l->chip_y + 3.0f, on, 0);
+        ui_text(label, l->chip_x + 15.0f, l->chip_y, w - 15.0f, h, UI_TEXT, g_fmt_ui);
+    }
+    if (l->record) {
+        MENU_HIT* hit = menu_hit_add(HIT_TOGGLE, l->chip_x, l->chip_y, w, h);
+        if (hit) {
+            hit->value = value;
+            hit->invert = invert;
+        }
+    }
+    l->chip_x += w + gap_x;
+}
+
+static void chips_end(MENU_LAYOUT* l) {
+    l->cy = l->chip_y + 15.0f + 8.0f;
+}
+
+typedef struct { const wchar_t* label; UINT32 color; } MENU_LEGEND;
+
+static void legend_grid(MENU_LAYOUT* l, const MENU_LEGEND* items, int count, int cols) {
+    const float gap = 12.0f;
+    const float row_h = 14.0f;
+    const float col_w = (l->bw - gap * (float)(cols - 1)) / (float)cols;
+    int i, rows = (count + cols - 1) / cols;
+    if (l->draw) {
+        for (i = 0; i < count; ++i) {
+            const float x = l->bx + (float)(i % cols) * (col_w + gap);
+            const float y = l->cy + (float)(i / cols) * (row_h + 3.0f);
+            g_brush->SetColor(col(items[i].color, 1.0f));
+            g_d2d_ctx->FillEllipse(
+                D2D1::Ellipse(D2D1::Point2F(x + 3.0f, y + 6.5f), 3.0f, 3.0f), g_brush);
+            ui_text(items[i].label, x + 12.0f, y, col_w - 12.0f, row_h,
+                    UI_MUTED, g_fmt_small);
+        }
+    }
+    l->cy += (float)rows * row_h + (float)(rows > 0 ? rows - 1 : 0) * 3.0f;
+}
+
+static void row_status(MENU_LAYOUT* l, const wchar_t* label, const wchar_t* value, int warn) {
+    const float x = l->bx, y = l->cy, w = l->bw;
+    if (l->draw) {
+        ui_line(x, y + 4.0f, x + w, y + 4.0f, UI_LINE_SOFT, 1.0f);
+        ui_text(label, x, y + 9.0f, w * 0.6f, 14.0f, 0xFF7A7A7Au, g_fmt_small);
+        ui_text(value, x + w * 0.4f, y + 9.0f, w * 0.6f, 14.0f,
+                warn ? UI_WARN : UI_TEXT, g_fmt_small_r);
+    }
+    l->cy += 24.0f;
+}
+
+/* ---- pages --------------------------------------------------------------- */
+
+typedef void (*MENU_BODY)(MENU_LAYOUT* l);
+
+static void panel_build(MENU_LAYOUT* l, int col, const wchar_t* title,
+                        MENU_BODY body, const wchar_t* note) {
+    const float x = l->col_x[col], y = l->col_y[col], w = l->col_w;
+    const int old_draw = l->draw, old_record = l->record;
+    float rows_end, note_h = 0.0f, bottom, ph;
+
+    l->px = x; l->py = y; l->pw = w;
+    l->bx = x + 10.0f; l->bw = w - 20.0f;
+    l->cy = y + 1.0f + MENU_PANEL_H2 + 5.0f;
+    l->draw = 0; l->record = 0;
+    body(l);
+    rows_end = l->cy + 7.0f;
+    if (note) note_h = ui_note_h(note, w - 20.0f);
+    bottom = rows_end + (note ? 1.0f + 5.0f + note_h + 8.0f : 1.0f);
+    ph = bottom - y;
+
+    if (old_draw) {
+        ui_fill(x, y, w, ph, UI_PANEL, 0.0f);
+        ui_stroke(x + 0.5f, y + 0.5f, w - 1.0f, ph - 1.0f, UI_LINE, 1.0f, 0.0f);
+        ui_stroke(x + 1.5f, y + 1.5f, w - 3.0f, ph - 3.0f, 0xFF000000u, 1.0f, 0.0f);
+        ui_vgrad(x + 1.0f, y + 1.0f, w - 2.0f, MENU_PANEL_H2,
+                 0xFF1F1F1Fu, 0xFF171717u);
+        ui_line(x + 1.0f, y + 1.0f + MENU_PANEL_H2 - 0.5f,
+                x + w - 1.0f, y + 1.0f + MENU_PANEL_H2 - 0.5f, UI_LINE_SOFT, 1.0f);
+        ui_text(title, x + 10.0f, y + 1.0f, w - 28.0f, MENU_PANEL_H2,
+                UI_TEXT, g_fmt_h2);
+        draw_tri_down(x + w - 11.0f, y + 1.0f + MENU_PANEL_H2 * 0.5f, 0xFF6A6A6Au);
+    }
+
+    l->draw = old_draw;
+    l->record = old_record;
+    l->bx = x + 10.0f; l->bw = w - 20.0f;
+    l->cy = y + 1.0f + MENU_PANEL_H2 + 5.0f;
+    body(l);
+
+    if (note && old_draw) {
+        ui_line(x + 10.0f, rows_end, x + w - 10.0f, rows_end, UI_LINE_SOFT, 1.0f);
+        ui_note_draw(note, x + 10.0f, rows_end + 6.0f, w - 20.0f, note_h);
+    }
+
+    l->col_y[col] = y + ph + MENU_GRID_GAP;
+    l->draw = old_draw;
+    l->record = old_record;
+    l->px = 0.0f; l->py = 0.0f; l->pw = 0.0f;
+}
+
+static void page_players(MENU_LAYOUT* l) {
+    panel_build(l, 0, L"Visibility", [](MENU_LAYOUT* p) {
+        row_toggle(p, L"Enable overlay", &g_cfg.esp, 0, 0);
+        row_toggle(p, L"Show own character", &g_cfg.show_self, 0, 0);
+        row_toggle(p, L"Clan members", &g_cfg.show_clan, 0, 0);
+        row_toggle(p, L"Party teammates", &g_cfg.show_party, 0, 0);
+        row_toggle(p, L"Police coworkers", &g_cfg.show_police, 0, 0);
+        row_toggle(p, L"NPC", &g_cfg.show_npcs, 0, 0);
+        row_toggle(p, L"Cops", &g_cfg.show_cops, 0, 0);
+        row_toggle(p, L"Criminals", &g_cfg.show_robbers, 0, 0);
+        row_toggle(p, L"Civilian", &g_cfg.show_civilians, 0, 0);
+        row_toggle(p, L"Prisoners", &g_cfg.show_prisoners, 0, 0);
+    }, L"Cops blue, civilians green, criminals red, prisoners orange. NPC visibility is filtered separately.");
+
+    panel_build(l, 0, L"Rendering", [](MENU_LAYOUT* p) {
+        row_toggle(p, L"Boxes", &g_cfg.boxes, 0, 0);
+        row_toggle(p, L"Skeleton", &g_cfg.skeleton, 0, 0);
+        row_toggle(p, L"Head marker", &g_cfg.show_head, 0, 0);
+        row_toggle(p, L"Chams", &g_cfg.cham_on, 0, 0);
+    }, NULL);
+
+    panel_build(l, 1, L"Vehicles", [](MENU_LAYOUT* p) {
+        row_toggle(p, L"Vehicle chams", &g_cfg.vehicle_chams, 0, 0);
+        row_toggle(p, L"Vehicle markers", &g_cfg.vehicle_markers, 0, 0);
+        row_toggle(p, L"Vehicle occupants", &g_cfg.vehicle_occupants, 0, 0);
+        row_toggle(p, L"Vehicle owner", &g_cfg.vehicle_owner, 0, 0);
+    }, L"Seated characters use the vehicle transform; skeletons are suppressed in a car.");
+
+    panel_build(l, 1, L"Ranges", [](MENU_LAYOUT* p) {
+        row_slider(p, L"ESP range", &g_cfg.max_dist, 0, 2000, 10, 100, L" m");
+        row_slider(p, L"Skeleton range", &g_cfg.skel_dist, 0, 2000, 10, 100, L" m");
+        row_slider(p, L"Box thickness", &g_cfg.line_w, 1, 4, 1, 1, L" px");
+        row_slider(p, L"Label range", &g_cfg.esp_text_dist, 0, 2000, 10, 100, L" m");
+    }, NULL);
+}
+
+static void page_labels(MENU_LAYOUT* l) {
+    panel_build(l, 0, L"Text lines", [](MENU_LAYOUT* p) {
+        row_toggle(p, L"Nicknames", &g_cfg.names, 0, 0);
+        row_toggle(p, L"Weapon names", &g_cfg.show_weapon, 0, 0);
+        row_toggle(p, L"Weapon icons", &g_cfg.esp_weapon_icon, 0, 0);
+        row_toggle(p, L"Weapon MK level", &g_cfg.esp_weapon_mk, 0, 0);
+        row_toggle(p, L"Role labels", &g_cfg.esp_role_label, 0, 0);
+        row_toggle(p, L"Distance", &g_cfg.distance, 0, 0);
+        row_toggle(p, L"Armor shield", &g_cfg.show_armor, 0, 0);
+        row_toggle(p, L"Crouching", &g_cfg.show_crouch, 0, 0);
+        row_toggle(p, L"Health bar", &g_cfg.health, 0, 0);
+    }, NULL);
+
+    panel_build(l, 1, L"Preview", [](MENU_LAYOUT* p) {
+        static const MENU_LEGEND items[3] = {
+            { L"Known nickname above the role label", 0xFF9D9D9Du },
+            { L"Weapon icon/name below; armor shield on the left", 0xFFFFB020u },
+            { L"Distance in metres", 0xFFA3D41Fu }
+        };
+        legend_grid(p, items, 3, 1);
+    }, L"Distance is measured from the camera, matching what the game reports, not from the character root.");
+}
+
+static void page_loot(MENU_LAYOUT* l) {
+    panel_build(l, 0, L"Sources", [](MENU_LAYOUT* p) {
+        row_toggle(p, L"Loot ESP", &g_cfg.loot, 0, 0);
+        row_toggle(p, L"Loot nodes", &g_cfg.loot_nodes, 0, 0);
+        row_toggle(p, L"Containers", &g_cfg.containers, 0, 0);
+        row_toggle(p, L"Doors", &g_cfg.doors, 0, 0);
+        row_toggle(p, L"Dropped loot", &g_cfg.dropped, 0, 0);
+        row_toggle(p, L"Vehicle loot", &g_cfg.vehicle_loot, 0, 0);
+    }, NULL);
+
+    panel_build(l, 0, L"Reveal", [](MENU_LAYOUT* p) {
+        row_toggle(p, L"Insta loot", &g_cfg.insta_loot, 0, 1);
+    }, L"Skips the per-cell reveal animation. Client-side; the game still runs its own slot update.");
+
+    panel_build(l, 0, L"Auto loot", [](MENU_LAYOUT* p) {
+        row_toggle(p, L"Auto loot", &g_cfg.autoloot, 0, 0);
+        row_slider(p, L"Loot range", &g_cfg.autoloot_range, 2, 50, 1, 1, L" m");
+        row_key(p, L"Interact key", &g_cfg.autoloot_key, 3);
+    }, L"Holds the interact key while a container or body is in reach and writes loot inside the range.");
+
+    panel_build(l, 1, L"Item prices", [](MENU_LAYOUT* p) {
+        row_toggle(p, L"Show prices", &g_cfg.prices, 0, 0);
+        row_combo(p, L"Price source", &g_cfg.price_source, g_price_names, 3);
+    }, NULL);
+
+    panel_build(l, 1, L"Rarity filter", [](MENU_LAYOUT* p) {
+        chips_begin(p);
+        row_chip(p, L"No rarity", &g_cfg.loot_tiers[0], 0);
+        row_chip(p, L"Common", &g_cfg.loot_tiers[1], 0);
+        row_chip(p, L"Uncommon", &g_cfg.loot_tiers[2], 0);
+        row_chip(p, L"Rare", &g_cfg.loot_tiers[3], 0);
+        row_chip(p, L"Epic", &g_cfg.loot_tiers[4], 0);
+        row_chip(p, L"Legendary", &g_cfg.loot_tiers[5], 0);
+        row_chip(p, L"Exotic", &g_cfg.loot_tiers[6], 0);
+        chips_end(p);
+    }, L"Unchecking a tier hides it everywhere it is drawn, including dropped and vehicle loot.");
+}
+
+static void page_aim(MENU_LAYOUT* l) {
+    panel_build(l, 0, L"Targeting", [](MENU_LAYOUT* p) {
+        const int los = br_get()->telem_los_state;
+        row_toggle(p, L"Aimbot", &g_cfg.aim, 0, 0);
+        row_toggle(p, L"Require fire held", &g_cfg.aim_fire, 0, 0);
+        row_toggle(p, L"Draw FOV circle", &g_cfg.fov_circle, 0, 0);
+        row_toggle(p, L"Visible only", &g_cfg.aim_los, 0, 0);
+        row_toggle(p, L"Legit mode", &g_cfg.aim_legit, 0, 0);
+        row_toggle(p, L"Nearest target", &g_cfg.aim_nearest_target, 0, 0);
+        row_toggle(p, L"Nearest body part", &g_cfg.aim_nearest_body, 0, 0);
+        row_toggle(p, L"Camera steering", &g_cfg.aim_mode, 0, 0);
+        row_toggle(p, L"Target clan members", &g_cfg.ign_clan, 1, 0);
+        row_toggle(p, L"Target police coworkers", &g_cfg.ign_police, 1, 0);
+        row_toggle(p, L"Target party teammates", &g_cfg.ign_party, 1, 0);
+        row_toggle(p, L"Ignore downed players", &g_cfg.ign_prone, 0, 0);
+        row_toggle(p, L"Ignore dead bodies", &g_cfg.ign_dead, 0, 0);
+        row_toggle(p, L"Ignore civilians", &g_cfg.ign_civilian, 0, 0);
+        row_status(p, L"Collision data",
+                   los >= 2 ? L"Ready" : los == 1 ? L"Loading" : L"Off", los < 2);
+    }, NULL);
+
+    panel_build(l, 0, L"Silent Aim", [](MENU_LAYOUT* p) {
+        row_toggle(p, L"Redirect shots", &g_cfg.silent, 0, 0);
+        row_slider(p, L"Headshot chance", &g_cfg.silent_head, 0, 100, 5, 1, L"%");
+        row_slider(p, L"Auto fire interval", &g_cfg.silent_fire_ms, 0, 1000, 10, 1, L" ms");
+    }, L"Bends the shot to the target without moving the view. Uses the Aimbot tab's hold key, FOV and range. The rest of the shots go to the chest; a blocked head falls back to the chest. While the hold key is down a click is sent every interval (0 ms disables auto fire).");
+
+    panel_build(l, 0, L"TriggerBot", [](MENU_LAYOUT* p) {
+        row_toggle(p, L"Enable TriggerBot", &g_cfg.trigger, 0, 0);
+        row_toggle(p, L"Head only", &g_cfg.trigger_head, 0, 0);
+        row_key(p, L"Hold key", &g_cfg.trigger_key, 2);
+        row_slider(p, L"Reaction delay", &g_cfg.trigger_delay, 0, 300, 1, 1, L" ms");
+        row_slider(p, L"Aim tolerance", &g_cfg.trigger_fov, 1, 80, 1, 1, L" px");
+        row_toggle(p, L"Require clear line of sight", &g_cfg.trigger_los, 0, 0);
+        row_toggle(p, L"Target clan members", &g_cfg.trig_ign_clan, 1, 0);
+        row_toggle(p, L"Target police coworkers", &g_cfg.trig_ign_police, 1, 0);
+        row_toggle(p, L"Target party teammates", &g_cfg.trig_ign_party, 1, 0);
+    }, L"The test is the crosshair, not a ray. Line of sight needs captured collision data, so a fresh session can stay silent for the first second.");
+
+    panel_build(l, 1, L"Control", [](MENU_LAYOUT* p) {
+        row_combo(p, L"Target group", &g_cfg.aim_bone, g_bone_names, RR_AIM_GROUP_COUNT);
+        row_key(p, L"Hold key", &g_cfg.aim_key, 1);
+        row_slider(p, L"FOV radius", &g_cfg.aim_fov, 10, 300, 1, 1, L" px");
+        row_slider(p, L"Smoothing", &g_cfg.aim_smooth, 1, 100, 1, 1, L"%");
+        row_slider(p, L"Aim range", &g_cfg.aim_dist, 0, 1000, 10, 1, L" m");
+    }, NULL);
+
+    panel_build(l, 1, L"Humanization", [](MENU_LAYOUT* p) {
+        row_toggle(p, L"Humanize", &g_cfg.aim_humanize, 0, 0);
+        row_slider(p, L"Strength", &g_cfg.aim_humanize_strength, 0, 100, 1, 1, L"%");
+        row_slider(p, L"Speed", &g_cfg.aim_humanize_speed, 1, 100, 1, 1, L"%");
+        row_toggle(p, L"Randomize bones", &g_cfg.aim_bone_random, 0, 0);
+        row_slider(p, L"Bone change interval", &g_cfg.aim_bone_interval, 50, 2000, 50, 1, L" ms");
+    }, L"Wobble stays inside the target body. Bone randomization picks a stable joint and changes it on the interval, so aim does not hop every frame.");
+
+    panel_build(l, 1, L"Weapon Spread", [](MENU_LAYOUT* p) {
+        row_toggle(p, L"Show spread / movement penalty", &g_cfg.show_spread, 0, 0);
+    }, L"Yellow: approximate weapon spread. Red: movement and airborne penalties. Read-only display.");
+}
+
+static void page_radar(MENU_LAYOUT* l) {
+    panel_build(l, 0, L"Settings", [](MENU_LAYOUT* p) {
+        row_toggle(p, L"Show radar", &g_cfg.radar, 0, 0);
+        row_toggle(p, L"Include world markers", &g_cfg.radar_world, 0, 0);
+        row_slider(p, L"Radar range", &g_cfg.radar_range, 25, 500, 5, 1, L" m");
+    }, L"The outer ring marks the selected range. The centre arrow is you; downed players are drawn as hollow dots.");
+
+    panel_build(l, 1, L"Legend", [](MENU_LAYOUT* p) {
+        static const MENU_LEGEND items[11] = {
+            { L"Clan", 0xFFDA99FFu },
+            { L"Police coworkers", 0xFF56FFF6u },
+            { L"Police", 0xFF5AAAFFu },
+            { L"Robbers", 0xFFFF5656u },
+            { L"Loose items", 0xFFEBEBEBu },
+            { L"Loot nodes", 0xFFC99BFFu },
+            { L"Containers", 0xFFFFBE5Cu },
+            { L"Doors", 0xFFC8C8C8u },
+            { L"Dropped loot", 0xFF6FE891u },
+            { L"Vehicle loot", 0xFF69B2FFu },
+            { L"Vehicles", 0xFFFFD66Eu }
+        };
+        legend_grid(p, items, 11, 2);
+    }, L"The visibility switches on the Players page also apply here.");
+}
+
+static void page_colors(MENU_LAYOUT* l) {
+    panel_build(l, 0, L"Markers", [](MENU_LAYOUT* p) {
+        row_swatch(p, L"Default marker", 0);
+        row_swatch(p, L"Downed marker", 5);
+        row_swatch(p, L"Name", 6);
+    }, NULL);
+
+    panel_build(l, 0, L"Interface", [](MENU_LAYOUT* p) {
+        row_key(p, L"Menu key", &g_cfg.menu_key, 5);
+        row_key(p, L"Overlay key", &g_cfg.insert_key, 6);
+    }, L"Keys are polled by this panel; the game does not see them while the menu is open.");
+
+    panel_build(l, 1, L"Labels & reticle", [](MENU_LAYOUT* p) {
+        row_swatch(p, L"Weapon", 7);
+        row_swatch(p, L"Distance", 8);
+        row_swatch(p, L"Armor", 9);
+        row_swatch(p, L"Aim circle", 14);
+    }, NULL);
+}
+
+static void draw_page_head(int page, float y) {
+    const float tw = ui_text_w(g_page_title[page], g_fmt_big);
+    ui_text(g_page_title[page], MENU_CONTENT_X, y + 1.0f, MENU_CONTENT_W, 16.0f,
+            0xFFD2D2D2u, g_fmt_big);
+    ui_text(g_page_sub[page], MENU_CONTENT_X + tw + 9.0f, y + 2.0f,
+            MENU_CONTENT_W - tw - 9.0f, 14.0f, UI_DIM, g_fmt_small);
+}
+
+static float menu_page_build(int page, float scroll, int draw, int record) {
+    MENU_LAYOUT l;
+    float base, bottom;
+
+    memset(&l, 0, sizeof l);
+    l.page = page;
+    l.draw = draw;
+    l.record = record;
+    l.scroll = scroll;
+    l.col_w = (MENU_CONTENT_W - MENU_GRID_GAP) * 0.5f;
+    l.col_x[0] = MENU_CONTENT_X;
+    l.col_x[1] = MENU_CONTENT_X + l.col_w + MENU_GRID_GAP;
+    g_hit_count = 0;
+
+    base = MENU_VIEW_TOP - scroll;
+    if (draw) draw_page_head(page, base);
+    l.col_y[0] = l.col_y[1] = base + 23.0f;
+
+    switch (page) {
+    case 0: page_players(&l); break;
+    case 1: page_labels(&l); break;
+    case 2: page_loot(&l); break;
+    case 3: page_aim(&l); break;
+    case 4: page_radar(&l); break;
+    default: page_colors(&l); break;
+    }
+
+    bottom = l.col_y[0] > l.col_y[1] ? l.col_y[0] : l.col_y[1];
+    return bottom - (base + 23.0f) + 23.0f;
+}
+
+/* ---- panel geometry, pointer and shared state ---------------------------- */
+
+typedef struct { float x, y, w, h, scale; } MENU_GEO;
+
+static float g_menu_scroll[6];
+static float g_menu_content_h = 0.0f;
+static int   g_menu_drag_hit = -1;
+static int   g_menu_scroll_drag = 0;
+static float g_menu_scroll_grab = 0.0f;
+static int   g_menu_popup = -1;
+static wchar_t g_menu_toast[72];
+static DWORD g_menu_toast_at = 0;
+
+static MENU_GEO menu_geo(float W, float H) {
+    MENU_GEO g;
+    /* 1:1 at 1080p: the design space is the same 976x640 document the WebView
+     * renders, so the native panel matches the HTML pixel for pixel on the
+     * common desktop resolution and scales uniformly elsewhere. */
+    float s = H / 1080.0f;
+    if (s < 0.66f) s = 0.66f;
+    if (s > 2.2f) s = 2.2f;
+    if (MENU_DW * s > W - 24.0f) s = (W - 24.0f) / MENU_DW;
+    if (s < 0.5f) s = 0.5f;
+    g.scale = s;
+    g.w = MENU_DW * s;
+    g.h = MENU_DH * s;
     if (g_cfg.menu_x >= 0 && g_cfg.menu_y >= 0) {
         g.x = (float)g_cfg.menu_x;
         g.y = (float)g_cfg.menu_y;
     } else {
-        g.x = (vw - g.w) * 0.5f;
-        g.y = (vh - g.h) * 0.5f;
+        g.x = (W - g.w) * 0.5f;
+        g.y = (H - g.h) * 0.5f;
     }
-    if (g.x > vw - g.w - 8.0f) g.x = vw - g.w - 8.0f;
-    if (g.y > vh - g.h - 8.0f) g.y = vh - g.h - 8.0f;
+    if (g.x > W - g.w - 8.0f) g.x = W - g.w - 8.0f;
+    if (g.y > H - g.h - 8.0f) g.y = H - g.h - 8.0f;
     if (g.x < 8.0f) g.x = 8.0f;
     if (g.y < 8.0f) g.y = 8.0f;
-    g.content_x = g.x + g.side;
-    g.content_w = g.w - g.side;
-    g.row_top = g.y + g.head;
     return g;
 }
 
-/* Tabs are stacked in the sidebar card under the logo. */
-static UI_RECT menu_tab_rect(const MENU_GEO* g, int tab) {
-    UI_RECT r;
-    r.x = g->x + 18.0f;
-    r.w = g->side - 36.0f;
-    r.h = MENU_TAB_H;
-    r.y = g->y + MENU_TAB_TOP + (float)tab * (MENU_TAB_H + 6.0f);
-    return r;
-}
-
-/* Rows start under the content header. Painting and the hit test both read
- * this, so a click on a row lands on that row at every resolution. */
-static float menu_rows_top(const MENU_GEO* g) { return g->row_top; }
-
-/* Cursor position in the swapchain's pixel space. The game hides its own
- * pointer during a match, so the panel paints one at this position. The client
- * is not always the swapchain size (DPI, borderless scaling), so the point is
- * scaled exactly like the painted surface. */
 static int menu_cursor(float* out_x, float* out_y) {
     POINT pt;
     RECT rc;
@@ -1618,116 +1904,177 @@ static int menu_cursor(float* out_x, float* out_y) {
     return 1;
 }
 
-static int menu_hit(UI_RECT r, float x, float y) {
-    return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+typedef struct { float save_x, load_x, close_x, pill_x, y, pill_w; } MENU_HEADER;
+
+static MENU_HEADER menu_header_layout(void) {
+    MENU_HEADER h;
+    h.y = 15.0f;
+    h.close_x = 949.0f;
+    h.load_x = 903.0f;
+    h.save_x = 857.0f;
+    h.pill_w = 78.0f;
+    h.pill_x = h.save_x - 8.0f - h.pill_w;
+    return h;
 }
 
-/* The logo block and the content header are one drag handle. On the sidebar
- * the strip stops at the first tab; in the content it stops at the header
- * rule, because the first row begins there. Neither area can steal a control
- * press. */
-static int menu_title_at(const MENU_GEO* g, float x, float y) {
-    if (x < g->x || x > g->x + g->w || y < g->y) return 0;
-    if (x < g->content_x) return y < g->y + MENU_TAB_TOP;
-    return y < g->y + g->head;
+static void menu_toast_set(const wchar_t* s) {
+    wcsncpy_s(g_menu_toast, 72, s, _TRUNCATE);
+    g_menu_toast_at = GetTickCount() + 1800u;
 }
 
-static int menu_tab_at(float cx, float cy) {
-    const MENU_GEO g = menu_geo(g_vw, g_vh);
-    int t;
-    for (t = 0; t < TAB_COUNT; ++t)
-        if (menu_hit(menu_tab_rect(&g, t), cx, cy)) return t;
-    return -1;
+static void menu_save_all(void) {
+    cfg_apply();
+    cfg_save();
 }
 
-/* Screen row to the global row index of the active tab. */
-static int menu_row_at(float cx, float cy) {
-    const MENU_GEO g = menu_geo(g_vw, g_vh);
-    const float top = menu_rows_top(&g);
-    int slot;
-    if (cx < g.content_x || cx > g.x + g.w) return -1;
-    if (cy < top || cy > top + g.rows * g.row) return -1;
-    slot = (int)((cy - top) / g.row);
-    if (slot < 0) slot = 0;
-    if (slot >= (int)g.rows) slot = (int)g.rows - 1;
-    return tab_row_at(g_menu_tab, slot);
+static void menu_close_panel(void) {
+    if (!g_menu_open) return;
+    g_menu_open = 0;
+    if (g_menu_clip_saved && rr_gate_foreground()) ClipCursor(&g_menu_clip);
+    g_menu_clip_saved = 0;
+    /* Save unconditionally: closing while a slider or a bind was still being
+     * edited used to drop the value because only a window drag wrote the ini. */
+    menu_save_all();
+    g_menu_win_drag = 0;
+    g_menu_win_moved = 0;
+    g_menu_rebind = 0;
+    g_menu_drag_hit = -1;
+    g_menu_popup = -1;
+    g_menu_lmb = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    cfg_apply();
+    rr_gate_set_open(0);
+    ilog("menu: closed");
 }
 
-/* Which right-hand control a row paints. The row table stays the single source
- * of truth for order; this only picks the widget. */
-enum { MK_TOGGLE, MK_NUMBER, MK_CHOICE, MK_KEY };
+static int menu_scroll_max(float content_h) {
+    const float maxs = content_h - MENU_VIEW_H;
+    return maxs > 0.0f ? (int)(maxs + 0.5f) : 0;
+}
 
-static int menu_kind(int row) {
-    if (menu_rebind_id(row)) return MK_KEY;
-    if (menu_num(row)) return MK_NUMBER;
-    switch (row) {
-    case M_AIMBONE:
-    case M_AAMODE:
-    case M_NCMODE:
-        return MK_CHOICE;
-    default:
-        return MK_TOGGLE;
+/* Combo/colour popup geometry, shared by painting and the click test. */
+static int menu_popup_geo(MENU_HIT* hit, float* px, float* py, float* pw,
+                          float* ph, float* item_h, int* cols, int* rows) {
+    if (!hit) return 0;
+    if (hit->kind == HIT_COMBO) {
+        *item_h = 21.0f;
+        *cols = 1;
+        *rows = hit->count;
+        *pw = hit->w;
+        *ph = (float)hit->count * 21.0f + 2.0f;
+        *px = hit->x;
+        *py = hit->y + hit->h + 2.0f;
+        if (*py + *ph > MENU_DH - 8.0f) *py = hit->y - *ph - 2.0f;
+        if (*py < 8.0f) *py = 8.0f;
+        if (*px + *pw > MENU_DW - 8.0f) *px = MENU_DW - 8.0f - *pw;
+        if (*px < 8.0f) *px = 8.0f;
+        return 1;
+    }
+    if (hit->kind == HIT_SWATCH) {
+        *item_h = 20.0f;
+        *cols = 8;
+        *rows = 3;
+        *pw = 8.0f * 22.0f + 2.0f;
+        *ph = 3.0f * 20.0f + 2.0f;
+        *px = hit->x + hit->w - *pw;
+        *py = hit->y + hit->h + 2.0f;
+        if (*py + *ph > MENU_DH - 8.0f) *py = hit->y - *ph - 2.0f;
+        if (*py < 8.0f) *py = 8.0f;
+        if (*px < 8.0f) *px = 8.0f;
+        if (*px + *pw > MENU_DW - 8.0f) *px = MENU_DW - 8.0f - *pw;
+        return 1;
+    }
+    return 0;
+}
+
+static const unsigned char g_palette[24][3] = {
+    { 0x56, 0xA8, 0xFF }, { 0xFF, 0xD6, 0x6E }, { 0xFF, 0xBE, 0x5C }, { 0xC9, 0x9B, 0xFF },
+    { 0x69, 0xB2, 0xFF }, { 0xFF, 0xFF, 0xFF }, { 0xCD, 0xCD, 0xCD }, { 0x9D, 0x9D, 0x9D },
+    { 0x5A, 0xAA, 0xFF }, { 0x6F, 0xE8, 0x91 }, { 0xDA, 0x99, 0xFF }, { 0xC5, 0xA7, 0xFF },
+    { 0xFF, 0x56, 0x56 }, { 0xA3, 0xD4, 0x1F }, { 0x37, 0xB1, 0xDA }, { 0xCC, 0x46, 0xCD },
+    { 0xCC, 0xE3, 0x35 }, { 0xFF, 0xB0, 0x20 }, { 0xFF, 0x9E, 0x64 }, { 0x7F, 0xB2, 0xFF },
+    { 0x7C, 0xFF, 0x7C }, { 0xEB, 0xEB, 0xEB }, { 0x56, 0xFF, 0xF6 }, { 0x00, 0x00, 0x00 }
+};
+
+static void menu_popup_choose(int index, float mx, float my) {
+    MENU_HIT* hit = (index >= 0 && index < g_hit_count) ? &g_hits[index] : NULL;
+    float px, py, pw, ph, ih;
+    int cols, rows;
+    if (!hit || !menu_popup_geo(hit, &px, &py, &pw, &ph, &ih, &cols, &rows)) return;
+    if (!point_in(mx, my, px, py, pw, ph)) return;
+    if (hit->kind == HIT_COMBO && hit->value) {
+        const int item = (int)((my - py - 1.0f) / ih);
+        if (item >= 0 && item < hit->count) {
+            *hit->value = item;
+            menu_save_all();
+            menu_toast_set(L"Setting changed");
+        }
+    } else if (hit->kind == HIT_SWATCH) {
+        const int col = (int)((mx - px - 1.0f) / 22.0f);
+        const int row = (int)((my - py - 1.0f) / ih);
+        const int p = row * 8 + col;
+        if (col >= 0 && col < 8 && row >= 0 && row < 3 && p >= 0 && p < 24) {
+            memcpy(g_cfg.color[hit->index], g_palette[p], 3);
+            menu_save_all();
+            menu_toast_set(L"Colour updated");
+        }
     }
 }
 
-/* The control strip on the right of a row. Tick and draw both read this, so a
- * drag starts exactly where the track is painted. */
-static UI_RECT menu_ctl_rect(const MENU_GEO* g, int slot) {
-    UI_RECT r;
-    r.w = MENU_CTL_W;
-    r.h = 22.0f;
-    r.x = g->x + g->w - g->pad - r.w;
-    r.y = menu_rows_top(g) + (float)slot * g->row + (g->row - r.h) * 0.5f;
-    return r;
+/* ---- input --------------------------------------------------------------- */
+
+static void menu_apply_slider(MENU_HIT* h, float mx) {
+    float f;
+    int v;
+    if (!h || h->kind != HIT_SLIDER || !h->value || h->track_w <= 1.0f) return;
+    f = (mx - h->track_x) / h->track_w;
+    if (f < 0.0f) f = 0.0f;
+    if (f > 1.0f) f = 1.0f;
+    v = h->lo + (int)(f * (float)(h->hi - h->lo) + 0.5f);
+    v = h->lo + ((v - h->lo + h->step / 2) / h->step) * h->step;
+    if (v < h->lo) v = h->lo;
+    if (v > h->hi) v = h->hi;
+    *h->value = v * h->mul;
+    cfg_apply();
 }
 
-/* Keeps the cursor inside the page after a tab switch or a resize. */
-static void menu_clamp_sel(void) {
-    const int n = tab_rows(g_menu_tab);
-    if (n < 1) { g_menu_sel = 0; return; }
-    if (g_menu_sel < 0) g_menu_sel = 0;
-    if (g_menu_sel >= n) g_menu_sel = n - 1;
+static void menu_toggle_field(MENU_HIT* h) {
+    if (!h || !h->value) return;
+    *h->value = *h->value ? 0 : 1;
+    menu_save_all();
 }
 
 static void menu_tick(void) {
-    static KEYREP k_menu, k_up, k_down, k_left, k_right, k_enter, k_space,
-                 k_pgup, k_pgdn;
-    int dir = 0, act = 0, vk;
+    static KEYREP k_menu, k_up, k_down, k_left, k_right, k_esc, k_pgup, k_pgdn,
+                 k_home, k_end;
+    float sx = 0.0f, sy = 0.0f, mx = 0.0f, my = 0.0f;
+    int wheel = rr_gate_take_wheel();
+    int have;
+    MENU_GEO g;
+    int page;
 
-    if (key_rep(g_cfg.menu_key, &k_menu)) {
+    if (key_edge(g_cfg.menu_key, &k_menu)) {
         if (!g_menu_open) {
             g_menu_clip_saved = GetClipCursor(&g_menu_clip);
             g_menu_open = 1;
+            g_menu_drag_hit = -1;
+            g_menu_popup = -1;
+            g_menu_scroll_drag = 0;
+            g_menu_rebind = 0;
+            g_menu_lmb = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+            cfg_apply();
+            rr_gate_set_open(1);
+            ilog("menu: open");
         } else {
-            g_menu_open = 0;
-            if (g_menu_clip_saved && rr_gate_foreground()) ClipCursor(&g_menu_clip);
-            g_menu_clip_saved = 0;
+            menu_close_panel();
         }
-        g_menu_rebind = 0;
-        g_menu_hover = -1;
-        g_menu_hover_tab = -1;
-        g_menu_drag_row = -1;
-        /* A drag interrupted by the menu key still keeps where the player put
-         * the window. */
-        if (g_menu_win_moved) menu_save();
-        g_menu_win_drag = 0;
-        g_menu_win_moved = 0;
-        /* The press that opened the panel must not also click a row. */
-        g_menu_lmb = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-        cfg_apply();
-        /* Flip the window filter in the same frame instead of waiting for
-         * maint_tick, so the next key or mouse message is already blocked. */
-        rr_gate_set_open(g_menu_open);
-        ilog("menu: %s tab=%d", g_menu_open ? "open" : "closed", g_menu_tab);
     }
     if (!g_menu_open) return;
 
-    /* The game clips the pointer to its window while the match runs; releasing
-     * the clip is what lets the OS position follow the mouse over the panel. */
     if (rr_gate_foreground()) ClipCursor(NULL);
 
     if (g_menu_rebind) {
         const DWORD since = GetTickCount() - g_menu_rebind_at;
+        int vk;
         for (vk = 1; vk <= 254; ++vk) {
             if (!(GetAsyncKeyState(vk) & 1)) continue;
             if (vk == VK_ESCAPE) {
@@ -1735,79 +2082,133 @@ static void menu_tick(void) {
                 ilog("menu: rebind cancelled");
                 return;
             }
-            /* The click that started a bind is still set in the key state for
-             * a moment; ignore mouse buttons that long so a click cannot bind
-             * itself to the row it landed on. */
             if (since < 300 && (vk == VK_LBUTTON || vk == VK_RBUTTON ||
                                 vk == VK_MBUTTON || vk == VK_XBUTTON1 ||
                                 vk == VK_XBUTTON2)) continue;
             if (g_menu_rebind == 1) g_cfg.aim_key = vk;
             else if (g_menu_rebind == 2) g_cfg.trigger_key = vk;
-            else if (g_menu_rebind == 4) g_cfg.aa_key = vk;
-            else if (g_menu_rebind == 5) g_cfg.menu_key = vk;
-            else if (g_menu_rebind == 6) g_cfg.insert_key = vk;
-            else g_cfg.autoloot_key = vk;
+            else if (g_menu_rebind == 3) g_cfg.autoloot_key = vk;
+            else if (g_menu_rebind == 5) {
+                g_cfg.menu_key = vk;
+                /* The poll that bound the key already saw it go down; hold the
+                 * repeat timer so the same press does not close the panel. */
+                k_menu.held = 1;
+                k_menu.next = GetTickCount() + 400;
+            } else if (g_menu_rebind == 6) g_cfg.insert_key = vk;
             ilog("menu: bind %s vk=%d",
                  g_menu_rebind == 1 ? "aim" : g_menu_rebind == 2 ? "trigger"
-                 : g_menu_rebind == 4 ? "anti-aim" : g_menu_rebind == 5 ? "menu"
-                 : g_menu_rebind == 6 ? "insert" : "interact", vk);
+                 : g_menu_rebind == 3 ? "interact"
+                 : g_menu_rebind == 5 ? "menu" : "overlay", vk);
             g_menu_rebind = 0;
-            menu_save();
+            menu_save_all();
+            menu_toast_set(L"Key bound");
             return;
         }
         return;
     }
 
-    /* Toggle knob animation, time based so it looks the same at any frame
-     * rate. Non-toggle rows hold at zero; their slot is simply unused. */
+    have = menu_cursor(&sx, &sy);
+    g = menu_geo(g_vw, g_vh);
+    if (have) {
+        mx = (sx - g.x) / g.scale;
+        my = (sy - g.y) / g.scale;
+    }
+
+    page = g_menu_tab < 0 || g_menu_tab > 5 ? 0 : g_menu_tab;
+
+    /* Wheel and keyboard scroll are applied before the page is laid out, so a
+     * press and the widget under it use the same frame of reference. While a
+     * popup is open the page must not move: the popup remembers a hit index,
+     * and scrolling would make that index name a different widget. */
+    if (g_menu_popup < 0) {
+        if (wheel && g_menu_drag_hit < 0)
+            g_menu_scroll[page] -= (float)wheel / 120.0f * 60.0f;
+        if (key_rep(VK_UP, &k_up)) g_menu_scroll[page] -= 30.0f;
+        if (key_rep(VK_DOWN, &k_down)) g_menu_scroll[page] += 30.0f;
+        if (key_rep(VK_HOME, &k_home)) g_menu_scroll[page] = 0.0f;
+        if (key_rep(VK_END, &k_end)) g_menu_scroll[page] = 100000.0f;
+    }
+
+    g_menu_content_h = menu_page_build(page, g_menu_scroll[page], 0, 1);
     {
-        const DWORD now = GetTickCount();
-        float dt = g_menu_anim_last ? (float)(now - g_menu_anim_last) : 16.0f;
-        g_menu_anim_last = now;
-        if (dt > 100.0f) dt = 100.0f;
-        {
-            const float step = dt / 130.0f;
-            int r;
-            for (r = 0; r < M_COUNT; ++r) {
-                const float want = (menu_toggle_value(r) > 0) ? 1.0f : 0.0f;
-                if (g_menu_anim[r] < want) {
-                    g_menu_anim[r] += step;
-                    if (g_menu_anim[r] > want) g_menu_anim[r] = want;
-                } else if (g_menu_anim[r] > want) {
-                    g_menu_anim[r] -= step;
-                    if (g_menu_anim[r] < want) g_menu_anim[r] = want;
-                }
-            }
+        const int maxs = menu_scroll_max(g_menu_content_h);
+        if (g_menu_scroll[page] < 0.0f) g_menu_scroll[page] = 0.0f;
+        if (g_menu_scroll[page] > (float)maxs) g_menu_scroll[page] = (float)maxs;
+        g_menu_content_h = menu_page_build(page, g_menu_scroll[page], 0, 1);
+    }
+
+    /* Page switching from the keyboard, matching the rail. */
+    if (g_menu_popup < 0) {
+        int next = -1;
+        if (key_rep(VK_LEFT, &k_left)) next = (page + 5) % 6;
+        if (key_rep(VK_RIGHT, &k_right)) next = (page + 1) % 6;
+        if (key_rep(VK_PRIOR, &k_pgup)) next = (page + 5) % 6;
+        if (key_rep(VK_NEXT, &k_pgdn)) next = (page + 1) % 6;
+        if (next >= 0) {
+            g_menu_tab = next;
+            g_menu_popup = -1;
+            g_menu_drag_hit = -1;
+            g_menu_scroll_drag = 0;
+            menu_save_all();
+            ilog("menu: tab=%d", next);
+            return;
         }
     }
 
-    menu_clamp_sel();
+    if (key_edge(VK_ESCAPE, &k_esc)) {
+        if (g_menu_popup >= 0) g_menu_popup = -1;
+        else menu_close_panel();
+        return;
+    }
 
-    /* Pointer: tabs first, then rows. A tab click must not fall through to the
-     * row under the pointer, and a number row starts a scrub when the press
-     * lands on its track. */
     {
-        float cx = 0.0f, cy = 0.0f;
         const int down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
         const int edge = down && !g_menu_lmb;
-        const int have = menu_cursor(&cx, &cy);
-        const MENU_GEO g = menu_geo(g_vw, g_vh);
+        const MENU_HEADER hb = menu_header_layout();
 
-        /* A press on the title strip starts a window drag. Handle it before
-         * tabs and rows so the same press cannot also toggle a control. */
-        if (have && edge && !g_menu_rebind && menu_title_at(&g, cx, cy)) {
+        /* Popup first: a click inside chooses, a click outside only closes it. */
+        if (g_menu_popup >= 0) {
+            if (have && edge) {
+                menu_popup_choose(g_menu_popup, mx, my);
+                g_menu_popup = -1;
+                g_menu_lmb = down;
+                return;
+            }
+            if (!down) g_menu_lmb = down;
+            return;
+        }
+
+        /* Header buttons and the drag handle. */
+        if (have && edge && point_in(mx, my, 6.0f, 11.0f, 964.0f, 26.0f) && !g_menu_win_drag) {
+            if (point_in(mx, my, hb.close_x, hb.y, 19.0f, 19.0f)) {
+                menu_close_panel();
+                return;
+            }
+            if (point_in(mx, my, hb.save_x, hb.y, 42.0f, 19.0f)) {
+                cfg_apply();
+                cfg_save();
+                menu_toast_set(L"Settings saved");
+                g_menu_lmb = down;
+                return;
+            }
+            if (point_in(mx, my, hb.load_x, hb.y, 42.0f, 19.0f)) {
+                cfg_load();
+                cfg_apply();
+                menu_toast_set(L"Settings loaded");
+                g_menu_lmb = down;
+                return;
+            }
             g_menu_win_drag = 1;
             g_menu_win_moved = 0;
-            g_menu_grab_x = cx - g.x;
-            g_menu_grab_y = cy - g.y;
-            g_menu_hover = g_menu_hover_tab = -1;
+            g_menu_grab_x = sx - g.x;
+            g_menu_grab_y = sy - g.y;
             g_menu_lmb = down;
             return;
         }
         if (g_menu_win_drag) {
             if (have && down) {
-                float nx = cx - g_menu_grab_x;
-                float ny = cy - g_menu_grab_y;
+                float nx = sx - g_menu_grab_x;
+                float ny = sy - g_menu_grab_y;
                 const float maxx = (g_vw - g.w - 8.0f > 8.0f) ? g_vw - g.w - 8.0f : 8.0f;
                 const float maxy = (g_vh - g.h - 8.0f > 8.0f) ? g_vh - g.h - 8.0f : 8.0f;
                 if (nx < 8.0f) nx = 8.0f;
@@ -1819,10 +2220,9 @@ static void menu_tick(void) {
                     g_menu_win_moved = 1;
                 g_cfg.menu_x = (int)(nx + 0.5f);
                 g_cfg.menu_y = (int)(ny + 0.5f);
-                g_menu_hover = g_menu_hover_tab = -1;
             }
             if (!down) {
-                if (g_menu_win_moved) menu_save();
+                if (g_menu_win_moved) menu_save_all();
                 g_menu_win_drag = 0;
                 g_menu_win_moved = 0;
             }
@@ -1830,393 +2230,429 @@ static void menu_tick(void) {
             return;
         }
 
-        if (have) {
-            const int tab = menu_tab_at(cx, cy);
-            const int row = menu_row_at(cx, cy);
-            g_menu_hover_tab = tab;
-            g_menu_hover = row;
+        /* Rail. */
+        if (have && edge && point_in(mx, my, MENU_RAIL_X, MENU_BODY_Y, MENU_RAIL_W, 372.0f)) {
+            const int tab = (int)((my - MENU_BODY_Y) / 62.0f);
+            if (tab >= 0 && tab < 6 && tab != page) {
+                g_menu_tab = tab;
+                g_menu_popup = -1;
+                g_menu_drag_hit = -1;
+                menu_save_all();
+            }
+            g_menu_lmb = down;
+            return;
+        }
 
-            if (edge && tab >= 0) {
-                if (tab != g_menu_tab) {
-                    g_menu_tab = tab;
-                    g_menu_sel = 0;
-                    g_menu_hover = -1;
-                    g_menu_drag_row = -1;
-                    cfg_apply();
+        /* Scrollbar: drag the thumb, or jump to a point on the track. */
+        if (have && edge && point_in(mx, my, 961.0f, MENU_VIEW_TOP, 9.0f, MENU_VIEW_H) &&
+            g_menu_content_h > MENU_VIEW_H) {
+            const float thumb_h = MENU_VIEW_H * MENU_VIEW_H / g_menu_content_h;
+            const float maxs = g_menu_content_h - MENU_VIEW_H;
+            const float thumb_y = MENU_VIEW_TOP + (g_menu_scroll[page] / maxs) *
+                                  (MENU_VIEW_H - thumb_h);
+            if (my >= thumb_y && my <= thumb_y + thumb_h) {
+                g_menu_scroll_grab = my - thumb_y;
+            } else {
+                g_menu_scroll_grab = thumb_h * 0.5f;
+                g_menu_scroll_drag = 1;
+            }
+            g_menu_scroll_drag = 1;
+            g_menu_lmb = down;
+            return;
+        }
+        if (g_menu_scroll_drag) {
+            if (have && down) {
+                const float thumb_h = MENU_VIEW_H * MENU_VIEW_H / g_menu_content_h;
+                const float maxs = g_menu_content_h - MENU_VIEW_H;
+                float f;
+                if (maxs <= 0.0f) f = 0.0f;
+                else f = (my - g_menu_scroll_grab - MENU_VIEW_TOP) /
+                         (MENU_VIEW_H - thumb_h);
+                if (f < 0.0f) f = 0.0f;
+                if (f > 1.0f) f = 1.0f;
+                g_menu_scroll[page] = f * maxs;
+            }
+            if (!down) g_menu_scroll_drag = 0;
+            g_menu_lmb = down;
+            return;
+        }
+
+        /* Widgets. */
+        if (have && edge) {
+            int i;
+            for (i = g_hit_count - 1; i >= 0; --i) {
+                MENU_HIT* hit = &g_hits[i];
+                if (!point_in(mx, my, hit->x, hit->y, hit->w, hit->h)) continue;
+                switch (hit->kind) {
+                case HIT_TOGGLE:
+                    menu_toggle_field(hit);
+                    break;
+                case HIT_SLIDER:
+                    g_menu_drag_hit = i;
+                    menu_apply_slider(hit, mx);
+                    break;
+                case HIT_COMBO:
+                case HIT_SWATCH:
+                    g_menu_popup = i;
+                    break;
+                case HIT_KEY:
+                    g_menu_rebind = hit->rebind;
+                    g_menu_rebind_at = GetTickCount();
+                    break;
+                default:
+                    break;
                 }
                 g_menu_lmb = down;
                 return;
             }
-            if (edge && row >= 0) {
-                const int kind = menu_kind(row);
-                const int slot = row - tab_first(g_menu_tab);
-                const UI_RECT ctl = menu_ctl_rect(&g, slot);
-                g_menu_sel = slot;
-                if (kind == MK_TOGGLE) {
-                    menu_set(row, 0, 1);
-                } else if (kind == MK_KEY) {
-                    menu_set(row, 0, 1);   /* arms the rebind and returns */
-                } else if (kind == MK_NUMBER) {
-                    if (menu_hit(ctl, cx, cy)) {
-                        g_menu_drag_row = row;
-                        g_menu_drag_x0 = cx;
-                        g_menu_drag_moved = 0;
-                    } else {
-                        menu_set(row, cx > g.content_x + g.content_w * 0.5f ? 1 : -1, 1);
-                    }
-                } else {
-                    int d;
-                    if (cx < ctl.x + 24.0f) d = -1;
-                    else if (cx > ctl.x + ctl.w - 24.0f) d = 1;
-                    else d = (cx > g.x + g.w * 0.5f) ? 1 : -1;
-                    menu_set(row, d, 1);
-                }
-                g_menu_lmb = down;
-                return;
-            }
-        } else {
-            g_menu_hover = g_menu_hover_tab = -1;
         }
 
-        /* Scrubbing continues while the button is held, even when the pointer
-         * leaves the track; releasing commits the ini once. */
-        if (have && g_menu_drag_row >= 0 && down) {
-            const int slot = g_menu_drag_row - tab_first(g_menu_tab);
-            const UI_RECT ctl = menu_ctl_rect(&g, slot);
-            if (!g_menu_drag_moved && fabsf(cx - g_menu_drag_x0) >= 2.0f)
-                g_menu_drag_moved = 1;
-            if (slot >= 0 && slot < (int)g.rows && g_menu_drag_moved)
-                menu_apply_frac(g_menu_drag_row,
-                                (cx - (ctl.x + 16.0f)) / (ctl.w - 32.0f));
-        }
-        if (!down && g_menu_drag_row >= 0) {
-            if (g_menu_drag_moved) menu_save();
-            g_menu_drag_row = -1;
-            g_menu_drag_moved = 0;
+        if (have && g_menu_drag_hit >= 0 && down && g_menu_drag_hit < g_hit_count)
+            menu_apply_slider(&g_hits[g_menu_drag_hit], mx);
+        if (!down && g_menu_drag_hit >= 0) {
+            g_menu_drag_hit = -1;
+            menu_save_all();
         }
         g_menu_lmb = down;
     }
+}
 
-    if (key_rep(VK_PRIOR, &k_pgup)) {
-        g_menu_tab = (g_menu_tab + TAB_COUNT - 1) % TAB_COUNT;
-        g_menu_sel = 0;
-        g_menu_hover = -1;
-        g_menu_hover_tab = -1;
-        g_menu_drag_row = -1;
-        return;
-    }
-    if (key_rep(VK_NEXT, &k_pgdn)) {
-        g_menu_tab = (g_menu_tab + 1) % TAB_COUNT;
-        g_menu_sel = 0;
-        g_menu_hover = -1;
-        g_menu_hover_tab = -1;
-        g_menu_drag_row = -1;
-        return;
-    }
+/* ---- painting ------------------------------------------------------------ */
 
-    menu_clamp_sel();
-    {
-        const int n = tab_rows(g_menu_tab);
-        if (n > 0) {
-            if (key_rep(VK_UP, &k_up))   g_menu_sel = (g_menu_sel + n - 1) % n;
-            if (key_rep(VK_DOWN, &k_down)) g_menu_sel = (g_menu_sel + 1) % n;
+static void menu_tab_icon(int tab, float x, float y, float s, UINT32 argb) {
+    const float cx = x + s * 0.5f, cy = y + s * 0.5f;
+    switch (tab) {
+    case 0: /* players */
+        g_brush->SetColor(col(argb, 1.0f));
+        g_d2d_ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx - s * 0.15f, cy - s * 0.22f),
+                                             s * 0.14f, s * 0.14f), g_brush, 1.2f);
+        ui_line(cx - s * 0.38f, cy + s * 0.35f, cx - s * 0.38f, cy + s * 0.24f, argb, 1.2f);
+        ui_line(cx - s * 0.38f, cy + s * 0.24f, cx - s * 0.30f, cy + s * 0.10f, argb, 1.2f);
+        ui_line(cx - s * 0.30f, cy + s * 0.10f, cx, cy + s * 0.10f, argb, 1.2f);
+        ui_line(cx, cy + s * 0.10f, cx + s * 0.08f, cy + s * 0.24f, argb, 1.2f);
+        ui_line(cx + s * 0.08f, cy + s * 0.24f, cx + s * 0.08f, cy + s * 0.35f, argb, 1.2f);
+        g_brush->SetColor(col(argb, 1.0f));
+        g_d2d_ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx + s * 0.24f, cy - s * 0.12f),
+                                             s * 0.10f, s * 0.10f), g_brush, 1.1f);
+        ui_line(cx + s * 0.10f, cy + s * 0.26f, cx + s * 0.40f, cy + s * 0.26f, argb, 1.1f);
+        break;
+    case 1: /* label tag */
+        ui_line(cx - s * 0.36f, cy + s * 0.02f, cx - s * 0.36f, cy - s * 0.26f, argb, 1.2f);
+        ui_line(cx - s * 0.36f, cy - s * 0.26f, cx - s * 0.04f, cy - s * 0.26f, argb, 1.2f);
+        ui_line(cx - s * 0.04f, cy - s * 0.26f, cx + s * 0.36f, cy + s * 0.10f, argb, 1.2f);
+        ui_line(cx + s * 0.36f, cy + s * 0.10f, cx - s * 0.06f, cy + s * 0.38f, argb, 1.2f);
+        ui_line(cx - s * 0.06f, cy + s * 0.38f, cx - s * 0.36f, cy + s * 0.02f, argb, 1.2f);
+        ui_fill(cx - s * 0.20f, cy - s * 0.12f, 2.6f, 2.6f, argb, 1.3f);
+        break;
+    case 2: /* loot crate */
+        ui_line(cx - s * 0.34f, cy - s * 0.08f, cx, cy - s * 0.34f, argb, 1.2f);
+        ui_line(cx, cy - s * 0.34f, cx + s * 0.34f, cy - s * 0.08f, argb, 1.2f);
+        ui_line(cx + s * 0.34f, cy - s * 0.08f, cx + s * 0.34f, cy + s * 0.28f, argb, 1.2f);
+        ui_line(cx + s * 0.34f, cy + s * 0.28f, cx, cy + s * 0.44f, argb, 1.2f);
+        ui_line(cx, cy + s * 0.44f, cx - s * 0.34f, cy + s * 0.28f, argb, 1.2f);
+        ui_line(cx - s * 0.34f, cy + s * 0.28f, cx - s * 0.34f, cy - s * 0.08f, argb, 1.2f);
+        ui_line(cx - s * 0.34f, cy - s * 0.08f, cx, cy + s * 0.14f, 0x80FFFFFFu, 1.0f);
+        ui_line(cx, cy + s * 0.14f, cx + s * 0.34f, cy - s * 0.08f, 0x80FFFFFFu, 1.0f);
+        ui_line(cx, cy + s * 0.14f, cx, cy + s * 0.44f, 0x80FFFFFFu, 1.0f);
+        break;
+    case 3: /* aim */
+        g_brush->SetColor(col(argb, 1.0f));
+        g_d2d_ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy),
+                                             s * 0.27f, s * 0.27f), g_brush, 1.2f);
+        ui_line(cx - s * 0.42f, cy, cx - s * 0.28f, cy, argb, 1.2f);
+        ui_line(cx + s * 0.28f, cy, cx + s * 0.42f, cy, argb, 1.2f);
+        ui_line(cx, cy - s * 0.42f, cx, cy - s * 0.28f, argb, 1.2f);
+        ui_line(cx, cy + s * 0.28f, cx, cy + s * 0.42f, argb, 1.2f);
+        break;
+    case 4: /* radar */
+        g_brush->SetColor(col(argb, 1.0f));
+        g_d2d_ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy),
+                                             s * 0.36f, s * 0.36f), g_brush, 1.2f);
+        ui_line(cx, cy, cx + s * 0.24f, cy - s * 0.24f, argb, 1.2f);
+        g_d2d_ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy),
+                                             s * 0.13f, s * 0.13f), g_brush, 1.0f);
+        break;
+    default: /* colours: droplet */
+        g_brush->SetColor(col(argb, 1.0f));
+        g_d2d_ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + s * 0.12f),
+                                             s * 0.22f, s * 0.22f), g_brush, 1.2f);
+        ui_line(cx - s * 0.14f, cy + s * 0.02f, cx, cy - s * 0.34f, argb, 1.2f);
+        ui_line(cx, cy - s * 0.34f, cx + s * 0.14f, cy + s * 0.02f, argb, 1.2f);
+        break;
+    }
+}
+
+static void menu_draw_popup(float mx, float my, int have) {
+    MENU_HIT* hit;
+    float px, py, pw, ph, ih;
+    int cols, rows, i;
+    if (g_menu_popup < 0 || g_menu_popup >= g_hit_count) return;
+    hit = &g_hits[g_menu_popup];
+    if (!menu_popup_geo(hit, &px, &py, &pw, &ph, &ih, &cols, &rows)) return;
+
+    ui_fill(px + 4.0f, py + 5.0f, pw, ph, 0x50000000u, 0.0f);
+    ui_fill(px, py, pw, ph, 0xFF1E1E1Eu, 0.0f);
+    ui_stroke(px + 0.5f, py + 0.5f, pw - 1.0f, ph - 1.0f, 0xFF333333u, 1.0f, 0.0f);
+
+    if (hit->kind == HIT_COMBO) {
+        for (i = 0; i < hit->count; ++i) {
+            const float iy = py + 1.0f + (float)i * ih;
+            const int hot = have && point_in(mx, my, px + 1.0f, iy, pw - 2.0f, ih);
+            const int sel = (hit->value && *hit->value == i);
+            if (hot) ui_fill(px + 1.0f, iy, pw - 2.0f, ih, 0xFF2B2B2Bu, 0.0f);
+            ui_text(hit->items[i], px + 7.0f, iy, pw - 14.0f, ih,
+                    sel ? UI_ACCENT : (hot ? UI_TEXT : UI_MUTED), g_fmt_combo);
+        }
+    } else {
+        for (i = 0; i < 24; ++i) {
+            const float cx = px + 1.0f + (float)(i % 8) * 22.0f;
+            const float cy = py + 1.0f + (float)(i / 8) * ih;
+            const int hot = have && point_in(mx, my, cx, cy, 22.0f, ih);
+            g_brush->SetColor(col(0xFF000000u | ((UINT32)g_palette[i][0] << 16) |
+                                  ((UINT32)g_palette[i][1] << 8) | g_palette[i][2], 1.0f));
+            g_d2d_ctx->FillRectangle(D2D1::RectF(cx + 3.0f, cy + 3.0f, cx + 19.0f, cy + 17.0f),
+                                     g_brush);
+            if (hot)
+                ui_stroke(cx + 2.5f, cy + 2.5f, 17.0f, 15.0f, UI_ACCENT, 1.0f, 0.0f);
         }
     }
-    if (key_rep(VK_LEFT, &k_left))   dir = -1;
-    if (key_rep(VK_RIGHT, &k_right)) dir = 1;
-    if (key_rep(VK_RETURN, &k_enter) || key_rep(VK_SPACE, &k_space)) act = 1;
-    if (dir || act) menu_set(tab_row_at(g_menu_tab, g_menu_sel), dir, act);
 }
 
 static void draw_menu(float W, float H, int seen) {
-    const MENU_GEO g = menu_geo(W, H);
-    int k, t;
-    RR_AIM_FRAME af;
-    float cur_x = 0.0f, cur_y = 0.0f;
-    int have_cur, on_title;
+    MENU_GEO g;
+    float mx = 0.0f, my = 0.0f;
+    int have;
+    int i;
+    DWORD now;
 
     if (!g_d2d_ctx || !g_brush) return;
-    if (!g_fmt_ui || !g_fmt_uiv || !g_fmt_big || !g_fmt_small ||
-        !g_fmt_small_r || !g_fmt_key || !g_fmt_tab) return;
+    if (!g_fmt_ui || !g_fmt_h2 || !g_fmt_note || !g_fmt_big || !g_fmt_small ||
+        !g_fmt_small_r || !g_fmt_tab || !g_fmt_tiny || !g_fmt_brand ||
+        !g_fmt_pill || !g_fmt_btn || !g_fmt_combo || !g_fmt_bind || !g_fmt_hex)
+        return;
 
-    have_cur = menu_cursor(&cur_x, &cur_y);
-    on_title = have_cur && menu_title_at(&g, cur_x, cur_y);
+    g = menu_geo(W, H);
+    have = menu_cursor(&mx, &my);
+    if (have) {
+        mx = (mx - g.x) / g.scale;
+        my = (my - g.y) / g.scale;
+    }
 
-    /* Drop shadow: two offset fills are the cheapest way to get depth without
-     * an effect graph. */
-    ui_fill(g.x + 6.0f, g.y + 12.0f, g.w, g.h, 0x40000000u, 14.0f);
-    ui_fill(g.x + 2.0f, g.y + 6.0f, g.w, g.h, 0x30000000u, 12.0f);
+    g_d2d_ctx->SetTransform(
+        D2D1::Matrix3x2F::Scale(g.scale, g.scale) *
+        D2D1::Matrix3x2F::Translation(g.x, g.y));
+    g_d2d_ctx->PushAxisAlignedClip(D2D1::RectF(0.0f, 0.0f, MENU_DW, MENU_DH),
+                                   D2D1_ANTIALIAS_MODE_ALIASED);
 
-    /* Window body and its hairline accent. */
-    ui_fill(g.x, g.y, g.w, g.h, UI_BG, 12.0f);
-    ui_stroke(g.x + 0.5f, g.y + 0.5f, g.w - 1.0f, g.h - 1.0f, UI_LINE, 1.0f, 12.0f);
-    ui_line(g.x + 14.0f, g.y + 1.0f, g.x + g.w - 14.0f, g.y + 1.0f,
-            0x405CC8FFu, 1.0f);
-
-    /* Sidebar card, logo, tabs and the close hint. */
+    /* Hard square shadow and the six-ring window bevel. */
+    ui_fill(8.0f, 10.0f, MENU_DW, MENU_DH, 0x50000000u, 0.0f);
+    ui_fill(0.0f, 0.0f, MENU_DW, MENU_DH, UI_BG, 0.0f);
     {
-        const float sx = g.x + 8.0f, sy = g.y + 8.0f;
-        const float sw = g.side - 16.0f, sh = g.h - 16.0f;
-
-        ui_fill(sx, sy, sw, sh, UI_SIDEBAR, 9.0f);
-        ui_stroke(sx + 0.5f, sy + 0.5f, sw - 1.0f, sh - 1.0f,
-                  UI_LINE_SOFT, 1.0f, 9.0f);
-        ui_line(g.content_x + 0.5f, g.y + 12.0f, g.content_x + 0.5f,
-                g.y + g.h - 12.0f, UI_LINE_SOFT, 1.0f);
-
-        /* Logo: an accent tile with a reticle, then the wordmark. */
-        {
-            const float lx = sx + 14.0f, ly = sy + 16.0f, ls = 30.0f;
-            const float icx = lx + ls * 0.5f, icy = ly + ls * 0.5f;
-            ui_fill(lx, ly, ls, ls, UI_ACCENT, 8.0f);
-            g_brush->SetColor(col(0xFF07121Bu, 1.0f));
-            g_d2d_ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(icx, icy),
-                                                 7.0f, 7.0f), g_brush, 1.4f);
-            ui_line(icx - 11.0f, icy, icx - 7.0f, icy, 0xFF07121Bu, 1.4f);
-            ui_line(icx + 7.0f, icy, icx + 11.0f, icy, 0xFF07121Bu, 1.4f);
-            ui_line(icx, icy - 11.0f, icx, icy - 7.0f, 0xFF07121Bu, 1.4f);
-            ui_line(icx, icy + 7.0f, icx, icy + 11.0f, 0xFF07121Bu, 1.4f);
-            ui_text(L"ROBRUN", lx + ls + 10.0f, ly - 2.0f, 110.0f, 20.0f,
-                    UI_TEXT, g_fmt_ui);
-            ui_text(L"INTERNAL", lx + ls + 10.0f, ly + 15.0f, 110.0f, 14.0f,
-                    UI_DIM, g_fmt_small);
-        }
-
-        for (t = 0; t < TAB_COUNT; ++t) {
-            const UI_RECT tr = menu_tab_rect(&g, t);
-            const int active = (t == g_menu_tab);
-            const int hot = (t == g_menu_hover_tab);
-
-            if (active) {
-                ui_fill(tr.x, tr.y, tr.w, tr.h, UI_SELECT, 7.0f);
-                ui_fill(tr.x, tr.y + 9.0f, 2.5f, tr.h - 18.0f, UI_ACCENT, 1.25f);
-                ui_stroke(tr.x + 0.5f, tr.y + 0.5f, tr.w - 1.0f, tr.h - 1.0f,
-                          UI_LINE, 1.0f, 7.0f);
-            } else if (hot) {
-                ui_fill(tr.x, tr.y, tr.w, tr.h, UI_HOVER, 7.0f);
-            }
-            menu_tab_icon(t, tr.x + 13.0f, tr.y + (tr.h - 16.0f) * 0.5f, 16.0f,
-                          active ? UI_ACCENT : (hot ? UI_TEXT : UI_MUTED));
-            ui_text(tab_label[t], tr.x + 40.0f, tr.y, tr.w - 50.0f, tr.h,
-                    active ? UI_TEXT : (hot ? 0xFFC8D4E2u : UI_MUTED), g_fmt_tab);
-        }
-
-        /* Close hint, painted as a keycap. */
-        {
-            wchar_t kb[32];
-            const wchar_t* name = key_label(g_cfg.menu_key, kb, 32);
-            const float fy = g.y + g.h - 46.0f;
-            const float kx = sx + sw - 16.0f - 56.0f;
-            ui_text(L"CLOSE", sx + 16.0f, fy, 80.0f, 22.0f, UI_DIM, g_fmt_small);
-            ui_fill(kx, fy + 1.0f, 56.0f, 20.0f, UI_HOVER, 5.0f);
-            ui_stroke(kx + 0.5f, fy + 1.5f, 55.0f, 19.0f, UI_LINE, 1.0f, 5.0f);
-            ui_text(name, kx, fy + 1.0f, 56.0f, 20.0f, UI_MUTED, g_fmt_key);
+        static const int ring[6] = { 12, 61, 43, 43, 43, 61 };
+        for (i = 0; i < 6; ++i) {
+            const UINT32 c = 0xFF000000u | ((UINT32)ring[i] << 16) |
+                             ((UINT32)ring[i] << 8) | (UINT32)ring[i];
+            ui_stroke((float)i + 0.5f, (float)i + 0.5f,
+                      MENU_DW - 2.0f * (float)i - 1.0f,
+                      MENU_DH - 2.0f * (float)i - 1.0f, c, 1.0f, 0.0f);
         }
     }
 
-    /* Content header. The dotted grip is the window handle: the same strip is
-     * what menu_tick uses to start a drag. */
+    /* Signature strip: cyan -> magenta -> lime. */
     {
-        const float hx = g.content_x + g.pad;
-        int gr, gc;
-        for (gr = 0; gr < 3; ++gr)
-            for (gc = 0; gc < 2; ++gc)
-                ui_fill(hx + (float)gc * 4.0f, g.y + 24.0f + (float)gr * 5.0f,
-                        2.0f, 2.0f,
-                        (on_title || g_menu_win_drag) ? UI_ACCENT : 0x66AFC4DAu,
-                        1.0f);
-        ui_text(tab_title[g_menu_tab], hx + 16.0f, g.y + 16.0f,
-                g.content_w - g.pad * 2.0f - 126.0f, 30.0f, UI_TEXT, g_fmt_big);
-        ui_text(tab_sub[g_menu_tab], hx + 16.0f, g.y + 44.0f,
-                g.content_w - g.pad * 2.0f - 126.0f, 18.0f, UI_DIM, g_fmt_small);
+        const float sx = 7.0f, sy = 6.0f, sw = 962.0f;
+        const int seg = 96;
+        for (i = 0; i < seg; ++i) {
+            const float t = (float)i / (float)seg;
+            const UINT32 c = (t < 0.5f)
+                ? ui_mix(0xFF37B1DAu, 0xFFCC46CDu, t * 2.0f)
+                : ui_mix(0xFFCC46CDu, 0xFFCCE335u, (t - 0.5f) * 2.0f);
+            ui_fill(sx + sw * (float)i / (float)seg, sy,
+                    sw / (float)seg + 1.0f, 4.0f, c, 0.0f);
+        }
+        ui_line(sx, sy + 4.0f, sx + sw, sy + 4.0f, 0xFF000000u, 1.0f);
+        ui_line(sx, sy + 5.0f, sx + sw, sy + 5.0f, 0xFF060606u, 1.0f);
     }
 
-    /* Status pill and the live player count, top right of the content. */
+    /* Title bar. */
     {
-        const int live = g_cfg.rage || g_cfg.aim || g_cfg.trigger || g_cfg.esp ||
-                         g_cfg.loot || g_cfg.radar || g_cfg.aa;
-        const float pw = 88.0f, ph = 24.0f;
-        const float px = g.x + g.w - g.pad - pw, py = g.y + 20.0f;
-        wchar_t seen_txt[32];
+        const MENU_HEADER hb = menu_header_layout();
+        /* The pill reports the game, not the switches: it is the same signal
+         * the HTML header has, so an all-features-off session still reads as
+         * attached while a body is on screen. */
+        const int live_now = seen > 0;
+        wchar_t pill[32];
+        const int save_hot = have && point_in(mx, my, hb.save_x, hb.y, 42.0f, 19.0f);
+        const int load_hot = have && point_in(mx, my, hb.load_x, hb.y, 42.0f, 19.0f);
+        const int close_hot = have && point_in(mx, my, hb.close_x, hb.y, 19.0f, 19.0f);
 
-        ui_fill(px, py, pw, ph, live ? 0x1F5BE3A6u : 0x14FFFFFFu, ph * 0.5f);
-        ui_stroke(px + 0.5f, py + 0.5f, pw - 1.0f, ph - 1.0f,
-                  live ? 0x405BE3A6u : UI_LINE, 1.0f, ph * 0.5f);
-        g_brush->SetColor(col(live ? UI_GREEN : UI_DIM, 1.0f));
-        g_d2d_ctx->FillEllipse(
-            D2D1::Ellipse(D2D1::Point2F(px + 15.0f, py + ph * 0.5f),
-                          3.2f, 3.2f), g_brush);
-        ui_text(live ? L"ACTIVE" : L"IDLE", px + 24.0f, py, pw - 30.0f, ph,
-                live ? UI_GREEN : UI_DIM, g_fmt_small);
-        _snwprintf_s(seen_txt, 32, _TRUNCATE, L"%d SEEN", seen);
-        ui_text(seen_txt, g.x + g.w - g.pad - 120.0f, g.y + 47.0f,
-                120.0f, 16.0f, UI_DIM, g_fmt_small_r);
-    }
+        ui_vgrad(6.0f, 11.0f, 964.0f, 26.0f, 0xFF1B1B1Bu, 0xFF141414u);
+        ui_line(6.0f, 37.0f, 970.0f, 37.0f, UI_BLACK, 1.0f);
 
-    ui_line(g.content_x + g.pad, g.y + g.head - 1.0f,
-            g.x + g.w - g.pad, g.y + g.head - 1.0f, UI_LINE_SOFT, 1.0f);
-
-    /* Rows. Group starts get a soft rule; the label and the right-hand widget
-     * are both laid out from the same geometry the pointer uses. */
-    for (k = 0; k < (int)g.rows; ++k) {
-        const int row = tab_row_at(g_menu_tab, k);
-        wchar_t label[64], value[64];
-        const float top = menu_rows_top(&g) + (float)k * g.row;
-        const UI_RECT ctl = menu_ctl_rect(&g, k);
-        const int sel = (k == g_menu_sel);
-        const int hot = (row == g_menu_hover);
-        const int kind = menu_kind(row);
-        int i;
-
-        menu_text(row, label, value, 64);
-        for (i = 0; label[i]; ++i)
-            if (label[i] >= L'a' && label[i] <= L'z') label[i] -= 32;
-
-        if (menu_group_start(row) && k > 0)
-            ui_line(g.content_x + g.pad, top, g.x + g.w - g.pad, top,
-                    UI_LINE_SOFT, 1.0f);
-
-        if (sel || hot) {
-            ui_fill(g.content_x + 8.0f, top + 2.0f,
-                    g.content_w - 16.0f, g.row - 4.0f,
-                    sel ? UI_SELECT : UI_HOVER, 6.0f);
-            if (sel)
-                ui_fill(g.content_x + 8.0f, top + 8.0f, 2.0f, g.row - 16.0f,
-                        UI_ACCENT, 1.0f);
-        }
-
+        /* Brand mark: three slices of the signature gradient. */
+        ui_fill(8.0f, 18.0f, 4.0f, 12.0f, 0xFF37B1DAu, 0.0f);
+        ui_fill(12.0f, 18.0f, 4.0f, 12.0f, 0xFFCC46CDu, 0.0f);
+        ui_fill(16.0f, 18.0f, 4.0f, 12.0f, 0xFFCCE335u, 0.0f);
+        ui_stroke(7.5f, 17.5f, 13.0f, 13.0f, UI_BLACK, 1.0f, 0.0f);
         {
-            const UINT32 lc = (row == M_RAGE && g_cfg.rage) ? UI_RED
-                            : sel ? UI_TEXT
-                            : hot ? 0xFFDCE6F2u : 0xFFC2CEDA;
-            ui_text(label, g.content_x + g.pad, top,
-                    ctl.x - (g.content_x + g.pad) - 12.0f, g.row, lc, g_fmt_ui);
+            const float bw = ui_text_w(L"FELONIOUS ", g_fmt_brand);
+            ui_text(L"FELONIOUS", 27.0f, 15.0f, 120.0f, 18.0f, 0xFF8A8A8Au, g_fmt_brand);
+            ui_text(L"FUNNERY", 27.0f + bw, 15.0f, 120.0f, 18.0f, UI_ACCENT, g_fmt_brand);
         }
 
-        switch (kind) {
-        case MK_TOGGLE: {
-            const float tw = 46.0f, th = 22.0f;
-            const float tx = ctl.x + ctl.w - tw;
-            const int on = g_menu_anim[row] > 0.5f;
-            ui_toggle(tx, ctl.y, tw, th, g_menu_anim[row],
-                      0xFF1D2835u, UI_ACCENT);
-            ui_text(on ? L"ON" : L"OFF", tx - 46.0f, ctl.y, 40.0f, th,
-                    on ? UI_GREEN : UI_DIM, g_fmt_small_r);
-            break;
-        }
-        case MK_KEY: {
-            const float kw = 108.0f, kh = 22.0f;
-            const float kx = ctl.x + ctl.w - kw;
-            const int bound = (g_menu_rebind &&
-                               menu_rebind_id(row) == g_menu_rebind);
-            ui_fill(kx, ctl.y, kw, kh, bound ? 0x2F5CC8FFu : UI_HOVER, 5.0f);
-            ui_stroke(kx + 0.5f, ctl.y + 0.5f, kw - 1.0f, kh - 1.0f,
-                      bound ? UI_ACCENT : UI_LINE, 1.0f, 5.0f);
-            ui_text(bound ? L"PRESS KEY" : value, kx, ctl.y, kw, kh,
-                    bound ? UI_ACCENT : (hot ? UI_TEXT : UI_MUTED), g_fmt_key);
-            break;
-        }
-        case MK_NUMBER: {
-            const float f = menu_frac(row);
-            const int dragging = (g_menu_drag_row == row);
-            ui_fill(ctl.x, ctl.y, ctl.w, ctl.h, UI_HOVER, 5.0f);
-            if (f > 0.0f)
-                ui_fill(ctl.x, ctl.y, ctl.w * f, ctl.h,
-                        dragging ? 0x4A2A7FA6u : 0x332A7FA6u, 5.0f);
-            ui_stroke(ctl.x + 0.5f, ctl.y + 0.5f, ctl.w - 1.0f, ctl.h - 1.0f,
-                      dragging ? UI_ACCENT : (hot ? 0xFF2E4256u : UI_LINE),
-                      1.0f, 5.0f);
-            if (f > 0.0f)
-                ui_fill(ctl.x + 1.0f, ctl.y + ctl.h - 3.0f,
-                        (ctl.w - 2.0f) * f, 2.0f,
-                        dragging ? UI_ACCENT : 0x805CC8FFu, 1.0f);
-            ui_chevron(ctl.x + 12.0f, ctl.y + ctl.h * 0.5f, -1,
-                       hot || sel ? UI_TEXT : UI_MUTED);
-            ui_chevron(ctl.x + ctl.w - 12.0f, ctl.y + ctl.h * 0.5f, 1,
-                       hot || sel ? UI_TEXT : UI_MUTED);
-            ui_text(value, ctl.x + 22.0f, ctl.y, ctl.w - 44.0f, ctl.h,
-                    dragging ? UI_ACCENT : (hot || sel ? UI_TEXT : 0xFFB9C6D4u),
-                    g_fmt_uiv);
-            break;
-        }
-        case MK_CHOICE: {
-            ui_fill(ctl.x, ctl.y, ctl.w, ctl.h, UI_HOVER, 5.0f);
-            ui_stroke(ctl.x + 0.5f, ctl.y + 0.5f, ctl.w - 1.0f, ctl.h - 1.0f,
-                      hot ? 0xFF2E4256u : UI_LINE, 1.0f, 5.0f);
-            ui_chevron(ctl.x + 12.0f, ctl.y + ctl.h * 0.5f, -1,
-                       hot || sel ? UI_TEXT : UI_MUTED);
-            ui_chevron(ctl.x + ctl.w - 12.0f, ctl.y + ctl.h * 0.5f, 1,
-                       hot || sel ? UI_TEXT : UI_MUTED);
-            ui_text(value, ctl.x + 22.0f, ctl.y, ctl.w - 44.0f, ctl.h,
-                    hot || sel ? UI_TEXT : 0xFFB9C6D4u, g_fmt_uiv);
-            break;
-        }
-        default: break;
-        }
-    }
-
-    /* Footer: key hints on the left, live aim calibration on the right. */
-    ui_line(g.content_x + g.pad, g.y + g.h - g.foot,
-            g.x + g.w - g.pad, g.y + g.h - g.foot, UI_LINE_SOFT, 1.0f);
-    if (g_menu_rebind) {
-        ui_text(L"PRESS ANY KEY", g.content_x + g.pad, g.y + g.h - g.foot,
-                g.content_w - g.pad * 2.0f, g.foot, UI_ACCENT, g_fmt_ui);
-        ui_text(L"ESC CANCELS", g.x + g.w - g.pad - 160.0f,
-                g.y + g.h - g.foot, 160.0f, g.foot, UI_MUTED, g_fmt_small_r);
-    } else {
-        wchar_t tele[128];
-        if (on_title || g_menu_win_drag) {
-            ui_text(L"HOLD LMB TO MOVE WINDOW", g.content_x + g.pad,
-                    g.y + g.h - g.foot, g.content_w * 0.52f, g.foot,
-                    UI_ACCENT, g_fmt_small);
-        } else {
-            wchar_t hint[128];
-            _snwprintf_s(hint, 128, _TRUNCATE,
-                         L"UP/DOWN  NAVIGATE    LEFT/RIGHT  ADJUST    ENTER  TOGGLE");
-            ui_text(hint, g.content_x + g.pad, g.y + g.h - g.foot,
-                    g.content_w * 0.52f, g.foot, UI_DIM, g_fmt_small);
-        }
-        rr_aim_frame_stats(&af);
-        if (af.picked)
-            _snwprintf_s(tele, 128, _TRUNCATE, L"DPC %.4f   AUTO CAL %d   N %d",
-                         (double)af.dpc, af.cal, af.cal_samples);
+        /* Status pill. */
+        if (live_now)
+            _snwprintf_s(pill, 32, _TRUNCATE, L"%d player%s", seen,
+                         seen == 1 ? L"" : L"s");
         else
-            _snwprintf_s(tele, 128, _TRUNCATE, L"DPC %.4f   AUTO CAL %d",
-                         (double)af.dpc, af.cal);
-        ui_text(tele, g.x + g.w - g.pad - 220.0f, g.y + g.h - g.foot,
-                220.0f, g.foot, UI_DIM, g_fmt_small_r);
+            wcscpy_s(pill, 32, L"No game");
+        ui_fill(hb.pill_x, hb.y, hb.pill_w, 17.0f, 0xFF101010u, 0.0f);
+        ui_stroke(hb.pill_x + 0.5f, hb.y + 0.5f, hb.pill_w - 1.0f, 16.0f,
+                  live_now ? 0xFF33440Au : UI_LINE, 1.0f, 0.0f);
+        g_brush->SetColor(col(live_now ? UI_ACCENT : 0xFF444444u, 1.0f));
+        g_d2d_ctx->FillEllipse(
+            D2D1::Ellipse(D2D1::Point2F(hb.pill_x + 8.0f, hb.y + 8.5f), 2.5f, 2.5f), g_brush);
+        ui_text(pill, hb.pill_x + 14.0f, hb.y,
+                hb.pill_w - 18.0f, 17.0f, live_now ? UI_TEXT : 0xFF7A7A7Au, g_fmt_pill);
+
+        /* Save / Load / close. */
+        ui_vgrad(hb.save_x, hb.y, 42.0f, 19.0f,
+                 save_hot ? 0xFF2C2C2Cu : 0xFF242424u,
+                 save_hot ? 0xFF222222u : 0xFF1C1C1Cu);
+        ui_stroke(hb.save_x + 0.5f, hb.y + 0.5f, 41.0f, 18.0f, UI_BLACK, 1.0f, 0.0f);
+        ui_text(L"Save", hb.save_x, hb.y, 42.0f, 19.0f,
+                save_hot ? 0xFFE6E6E6u : 0xFFB5B5B5u, g_fmt_btn);
+
+        ui_vgrad(hb.load_x, hb.y, 42.0f, 19.0f,
+                 load_hot ? 0xFF2C2C2Cu : 0xFF242424u,
+                 load_hot ? 0xFF222222u : 0xFF1C1C1Cu);
+        ui_stroke(hb.load_x + 0.5f, hb.y + 0.5f, 41.0f, 18.0f, UI_BLACK, 1.0f, 0.0f);
+        ui_text(L"Load", hb.load_x, hb.y, 42.0f, 19.0f,
+                load_hot ? 0xFFE6E6E6u : 0xFFB5B5B5u, g_fmt_btn);
+
+        ui_vgrad(hb.close_x, hb.y, 19.0f, 19.0f,
+                 close_hot ? 0xFF2C2C2Cu : 0xFF242424u,
+                 close_hot ? 0xFF222222u : 0xFF1C1C1Cu);
+        ui_stroke(hb.close_x + 0.5f, hb.y + 0.5f, 18.0f, 18.0f, UI_BLACK, 1.0f, 0.0f);
+        ui_line(hb.close_x + 6.0f, hb.y + 6.0f, hb.close_x + 13.0f, hb.y + 13.0f,
+                close_hot ? 0xFFFFFFFFu : 0xFF9D9D9Du, 1.4f);
+        ui_line(hb.close_x + 13.0f, hb.y + 6.0f, hb.close_x + 6.0f, hb.y + 13.0f,
+                close_hot ? 0xFFFFFFFFu : 0xFF9D9D9Du, 1.4f);
     }
 
-    /* Painted pointer: the game hides the OS cursor, so without this the panel
-     * would take clicks from an invisible hand. Over the drag strip it turns
-     * into a four-way move cursor so the handle is discoverable. */
-    if (have_cur && cur_x >= -4.0f && cur_y >= -4.0f &&
-        cur_x <= W + 40.0f && cur_y <= H + 40.0f) {
-        const float cx = cur_x, cy = cur_y;
-        if (on_title || g_menu_win_drag) {
-            const float r = 9.0f;
-            ui_line(cx - r, cy, cx + r, cy, 0x80000000u, 3.0f);
-            ui_line(cx, cy - r, cx, cy + r, 0x80000000u, 3.0f);
-            ui_line(cx - r, cy, cx + r, cy, UI_ACCENT, 1.5f);
-            ui_line(cx, cy - r, cx, cy + r, UI_ACCENT, 1.5f);
-            ui_line(cx - r, cy, cx - r + 4.0f, cy - 3.0f, UI_ACCENT, 1.4f);
-            ui_line(cx - r, cy, cx - r + 4.0f, cy + 3.0f, UI_ACCENT, 1.4f);
-            ui_line(cx + r, cy, cx + r - 4.0f, cy - 3.0f, UI_ACCENT, 1.4f);
-            ui_line(cx + r, cy, cx + r - 4.0f, cy + 3.0f, UI_ACCENT, 1.4f);
-            ui_line(cx, cy - r, cx - 3.0f, cy - r + 4.0f, UI_ACCENT, 1.4f);
-            ui_line(cx, cy - r, cx + 3.0f, cy - r + 4.0f, UI_ACCENT, 1.4f);
-            ui_line(cx, cy + r, cx - 3.0f, cy + r - 4.0f, UI_ACCENT, 1.4f);
-            ui_line(cx, cy + r, cx + 3.0f, cy + r - 4.0f, UI_ACCENT, 1.4f);
-        } else {
-            ui_line(cx - 10.0f, cy + 1.0f, cx - 3.0f, cy + 1.0f, 0x80000000u, 2.4f);
-            ui_line(cx - 10.0f, cy, cx - 3.0f, cy, UI_ACCENT, 1.6f);
-            ui_line(cx + 3.0f, cy, cx + 10.0f, cy, UI_ACCENT, 1.6f);
-            ui_line(cx, cy - 10.0f, cx, cy - 3.0f, UI_ACCENT, 1.6f);
-            ui_line(cx, cy + 3.0f, cx, cy + 10.0f, UI_ACCENT, 1.6f);
-            ui_fill(cx - 1.5f, cy - 1.5f, 3.0f, 3.0f, UI_ACCENT, 1.5f);
+    /* Rail. */
+    {
+        ui_fill(MENU_RAIL_X, MENU_BODY_Y, MENU_RAIL_W, MENU_BODY_BOT - MENU_BODY_Y,
+                UI_SIDEBAR, 0.0f);
+        ui_line(90.0f, MENU_BODY_Y, 90.0f, MENU_BODY_BOT, UI_LINE, 1.0f);
+        ui_line(91.0f, MENU_BODY_Y, 91.0f, MENU_BODY_BOT, 0xFF000000u, 1.0f);
+
+        for (i = 0; i < 6; ++i) {
+            const float ty = MENU_BODY_Y + (float)i * 62.0f;
+            const int active = (i == g_menu_tab);
+            const int hot = have && point_in(mx, my, MENU_RAIL_X, ty, MENU_RAIL_W, 62.0f) &&
+                            !active;
+            const UINT32 ic = active ? UI_TEXT : (hot ? 0xFF8C8C8Cu : UI_DIM);
+            if (active) {
+                ui_fill(MENU_RAIL_X, ty, MENU_RAIL_W, 62.0f, UI_BG, 0.0f);
+                ui_line(MENU_RAIL_X, ty, MENU_RAIL_X + MENU_RAIL_W, ty, UI_LINE, 1.0f);
+                ui_line(MENU_RAIL_X, ty + 61.0f, MENU_RAIL_X + MENU_RAIL_W, ty + 61.0f,
+                        0xFF000000u, 1.0f);
+                ui_line(MENU_RAIL_X, ty, MENU_RAIL_X, ty + 62.0f, UI_LINE, 1.0f);
+                ui_line(MENU_RAIL_X + MENU_RAIL_W - 1.0f, ty,
+                        MENU_RAIL_X + MENU_RAIL_W - 1.0f, ty + 62.0f, 0xFF000000u, 1.0f);
+            } else {
+                if (hot)
+                    ui_fill(MENU_RAIL_X + 1.0f, ty + 1.0f, MENU_RAIL_W - 2.0f, 60.0f,
+                            0xFF101010u, 0.0f);
+                ui_line(MENU_RAIL_X, ty + 61.0f, MENU_RAIL_X + MENU_RAIL_W, ty + 61.0f,
+                        UI_LINE, 1.0f);
+            }
+            menu_tab_icon(i, 31.5f, ty + 11.0f, 21.0f, ic);
+            ui_text(g_page_title[i], MENU_RAIL_X, ty + 38.0f, MENU_RAIL_W, 12.0f,
+                    active ? 0xFFD2D2D2u : (hot ? 0xFF8C8C8Cu : UI_DIM), g_fmt_tab);
+        }
+        ui_text(L"RR 30", MENU_RAIL_X, MENU_BODY_BOT - 17.0f, MENU_RAIL_W, 11.0f,
+                UI_FAINT, g_fmt_tab);
+    }
+
+    /* Measure first: the scrollbar needs the total height and the page build
+     * paints immediately, so it cannot be drawn before the clip is in place. */
+    g_menu_content_h = menu_page_build(g_menu_tab, g_menu_scroll[g_menu_tab], 0, 0);
+    g_d2d_ctx->PushAxisAlignedClip(
+        D2D1::RectF(MENU_MAIN_X, MENU_BODY_Y, 970.0f, MENU_BODY_BOT),
+        D2D1_ANTIALIAS_MODE_ALIASED);
+    menu_page_build(g_menu_tab, g_menu_scroll[g_menu_tab], 1, 1);
+    g_d2d_ctx->PopAxisAlignedClip();
+
+    /* Scrollbar. */
+    if (g_menu_content_h > MENU_VIEW_H) {
+        const float thumb_h = MENU_VIEW_H * MENU_VIEW_H / g_menu_content_h;
+        const float maxs = g_menu_content_h - MENU_VIEW_H;
+        const float thumb_y = MENU_VIEW_TOP + (g_menu_scroll[g_menu_tab] / maxs) *
+                              (MENU_VIEW_H - thumb_h);
+        const int hot = have && point_in(mx, my, 961.0f, thumb_y, 9.0f, thumb_h);
+        ui_fill(964.0f, thumb_y + 3.0f, 3.0f, thumb_h - 6.0f,
+                hot ? 0xFF555555u : 0xFF414141u, 0.0f);
+    }
+
+    /* Footer. */
+    {
+        ui_fill(6.0f, MENU_BODY_BOT, 964.0f, 21.0f, UI_SIDEBAR, 0.0f);
+        ui_line(6.0f, MENU_BODY_BOT, 970.0f, MENU_BODY_BOT, UI_LINE, 1.0f);
+        g_brush->SetColor(col(seen > 0 ? UI_ACCENT : 0xFF333333u, 1.0f));
+        g_d2d_ctx->FillEllipse(
+            D2D1::Ellipse(D2D1::Point2F(14.0f, 623.5f), 2.5f, 2.5f), g_brush);
+        ui_text(seen > 0 ? L"Attached to ROB RUN" : L"Waiting for game",
+                22.0f, 613.0f, 260.0f, 21.0f, UI_DIM, g_fmt_note);
+        {
+            const wchar_t* keys = L"F1 menu    Insert overlay    Wheel scroll";
+            const float kw = ui_text_w(keys, g_fmt_tiny);
+            ui_text(keys, 970.0f - 8.0f - kw, 613.0f, kw + 2.0f, 21.0f,
+                    UI_DIM, g_fmt_tiny);
         }
     }
+
+    menu_draw_popup(mx, my, have);
+
+    /* Toast. */
+    now = GetTickCount();
+    if (g_menu_toast[0] && (long)(now - g_menu_toast_at) < 0) {
+        const float tw = ui_text_w(g_menu_toast, g_fmt_small);
+        const float bw = tw + 22.0f;
+        ui_fill(970.0f - bw - 6.0f, MENU_BODY_BOT - 32.0f, bw, 24.0f, 0xFF1C1C1Cu, 0.0f);
+        ui_stroke(970.0f - bw - 5.5f, MENU_BODY_BOT - 31.5f, bw - 1.0f, 23.0f,
+                  0xFF333333u, 1.0f, 0.0f);
+        ui_text(g_menu_toast, 970.0f - bw + 5.0f, MENU_BODY_BOT - 32.0f, bw - 10.0f, 24.0f,
+                UI_TEXT, g_fmt_small);
+    }
+
+    /* Painted pointer. */
+    if (have && mx >= 0.0f && my >= 0.0f && mx <= MENU_DW && my <= MENU_DH) {
+        const MENU_HEADER hb = menu_header_layout();
+        const int on_btn = point_in(mx, my, hb.save_x, hb.y, 42.0f, 19.0f) ||
+                           point_in(mx, my, hb.load_x, hb.y, 42.0f, 19.0f) ||
+                           point_in(mx, my, hb.close_x, hb.y, 19.0f, 19.0f);
+        if (point_in(mx, my, 6.0f, 11.0f, 964.0f, 26.0f) && !on_btn) {
+            const float r = 9.0f;
+            ui_line(mx - r, my, mx + r, my, 0x80000000u, 3.0f);
+            ui_line(mx, my - r, mx, my + r, 0x80000000u, 3.0f);
+            ui_line(mx - r, my, mx + r, my, UI_ACCENT, 1.5f);
+            ui_line(mx, my - r, mx, my + r, UI_ACCENT, 1.5f);
+        } else {
+            ui_line(mx - 10.0f, my + 1.0f, mx - 3.0f, my + 1.0f, 0x80000000u, 2.4f);
+            ui_line(mx - 10.0f, my, mx - 3.0f, my, UI_ACCENT, 1.6f);
+            ui_line(mx + 3.0f, my, mx + 10.0f, my, UI_ACCENT, 1.6f);
+            ui_line(mx, my - 10.0f, mx, my - 3.0f, UI_ACCENT, 1.6f);
+            ui_line(mx, my + 3.0f, mx, my + 10.0f, UI_ACCENT, 1.6f);
+            ui_fill(mx - 1.5f, my - 1.5f, 3.0f, 3.0f, UI_ACCENT, 1.5f);
+        }
+    }
+
+    g_d2d_ctx->PopAxisAlignedClip();
+    g_d2d_ctx->SetTransform(D2D1::Matrix3x2F::Identity());
 }
+
 
 /* Full rig skeleton. The generated bone table lives in rr_game.c, so the
  * payload asks for one parent index at a time instead of compiling the model
@@ -2292,9 +2728,18 @@ static int loot_kind_on(int kind) {
     }
 }
 
+/* Unknown rarity shares the "No rarity" bucket, same as the WebView schema. */
+static int loot_tier_on(int rarity) {
+    if (rarity >= 1 && rarity <= 6) return g_cfg.loot_tiers[rarity];
+    return g_cfg.loot_tiers[0];
+}
+
 /* Set every frame by the marker pass: a container or a body inside loot range
  * is what the auto-loot key hold reacts to. */
 static int g_interact_near = 0;
+
+/* Cached DirectWrite caption, defined with the HUD below. */
+static void hud_draw_text(const wchar_t* s, float cx, float y, UINT32 argb);
 
 static void draw_loot_markers(const RR_PLAYER* players, int n, const RR_CAMERA* cam,
                               int vw, int vh) {
@@ -2314,6 +2759,7 @@ static void draw_loot_markers(const RR_PLAYER* players, int n, const RR_CAMERA* 
             if (p->dist <= (float)g_cfg.autoloot_range) g_interact_near = 1;
         }
         if (!loot_kind_on(p->is_loot)) continue;
+        if (!loot_tier_on(p->loot_rarity)) continue;
         if (p->dist > maxm) continue;
         if (!game_w2s(cam, &p->pos, vw, vh, &x, &y)) continue;
         if (x < -200.0f || x > vw + 200.0f || y < -100.0f || y > vh + 100.0f) continue;
@@ -2323,15 +2769,29 @@ static void draw_loot_markers(const RR_PLAYER* players, int n, const RR_CAMERA* 
         dot = D2D1::Ellipse(D2D1::Point2F(x, y), 3.6f, 3.6f);
         g_d2d_ctx->FillEllipse(dot, g_brush);
 
+        /* Dots stay at the full marker range; the label stack uses the same
+         * label-range setting (and cached layouts) as the player captions.
+         * Hundreds of loot names across a 2 km ESP range used to create a
+         * DirectWrite layout per marker per frame, which dominated the frame
+         * time in dense scenes. */
+        if (!rr_esp_labels_visible(p->dist, g_cfg.esp_text_dist)) continue;
         narrow_to_wide(p->name[0] ? p->name : "loot", wname, RR_NAME_MAX);
-        if (g_cfg.prices && (p->is_loot == 1 || p->is_loot == 5 || p->is_loot == 6) &&
-            (p->loot_sell_price > 0 || p->loot_base_price > 0)) {
-            int price = p->loot_sell_price > 0 ? p->loot_sell_price : p->loot_base_price;
-            _snwprintf_s(line, 160, _TRUNCATE, L"%s  %d  %.0fm", wname, price, (double)p->dist);
+        if (g_cfg.prices && (p->is_loot == 1 || p->is_loot == 5 || p->is_loot == 6)) {
+            const int npc = p->loot_sell_price > 0 ? p->loot_sell_price : 0;
+            const int base = p->loot_base_price > 0 ? p->loot_base_price : 0;
+            int price = 0;
+            if (g_cfg.price_source == 1) price = base;
+            else if (g_cfg.price_source == 2) price = npc + base;
+            else price = npc > 0 ? npc : base;
+            if (price > 0)
+                _snwprintf_s(line, 160, _TRUNCATE, L"%s  %d  %.0fm", wname, price, (double)p->dist);
+            else
+                _snwprintf_s(line, 160, _TRUNCATE, L"%s  %.0fm", wname, (double)p->dist);
         } else {
             _snwprintf_s(line, 160, _TRUNCATE, L"%s  %.0fm", wname, (double)p->dist);
         }
-        draw_text(line, x, y - 16.0f, 320.0f, rgb);
+        hud_draw_text(line, x, y - 16.0f, rgb);
+        ++g_prof_loot_labels;
     }
 }
 
@@ -2381,7 +2841,17 @@ static void draw_radar(const RR_PLAYER* players, int n, const RR_CAMERA* cam,
 
         if (!p->valid || p == local) continue;
         if (p->is_loot) {
-            if (!g_cfg.radar_loot || !loot_kind_on(p->is_loot)) continue;
+            if (!g_cfg.radar_world || !loot_kind_on(p->is_loot) ||
+                !loot_tier_on(p->loot_rarity)) continue;
+        } else if (p->is_vehicle) {
+            if (!g_cfg.radar_world || !g_cfg.vehicle_markers) continue;
+        } else {
+            if (!rr_relationship_allowed(p->relationships, g_cfg.show_clan,
+                                         g_cfg.show_police, g_cfg.show_party)) continue;
+            if (p->is_npc && !g_cfg.show_npcs) continue;
+            if (!rr_category_allowed(p->role, g_cfg.show_cops, g_cfg.show_robbers,
+                                     g_cfg.show_civilians, g_cfg.show_prisoners,
+                                     g_cfg.show_npcs)) continue;
         }
         dx = p->pos.x - local->pos.x;
         dz = p->pos.z - local->pos.z;
@@ -2394,7 +2864,8 @@ static void draw_radar(const RR_PLAYER* players, int n, const RR_CAMERA* cam,
 
         if (p->is_loot) rgb = loot_color(p->is_loot, p->loot_rarity);
         else if (p->is_vehicle) rgb = 0xFFFFD66E;
-        else rgb = color_for(p);
+        else rgb = (p->dead || p->health == 0 || p->prone == 1 || p->knocked == 1)
+                   ? slot_argb(5) : color_for(p);
 
         g_brush->SetColor(col(rgb, 1.0f));
         if (!p->is_loot && !p->is_vehicle && (p->dead || p->health == 0)) {
@@ -2517,6 +2988,7 @@ static RR_HUD_TEXT_SLOT* hud_text_slot(const wchar_t* s) {
         if (FAILED(g_dw->CreateTextLayout(s, (UINT32)wcslen(s), g_fmt,
                                           RR_HUD_TEXT_CAP, RR_HUD_TEXT_H + 6.0f,
                                           &layout)) || !layout) return NULL;
+        ++g_prof_text_builds;
         width = RR_HUD_TEXT_CAP * 0.5f;
         if (SUCCEEDED(layout->GetMetrics(&m)) && isfinite(m.widthIncludingTrailingWhitespace))
             width = m.widthIncludingTrailingWhitespace;
@@ -2929,239 +3401,52 @@ static void ign_draw(float W, float H) {
     }
 }
 
-/* ---- AIM panel -----------------------------------------------------------
- * Enable, bone, FOV, smoothing, nospread and the steering mode. Camera aim
- * writes the game's own look rotation; mouse aim keeps the calibrated servo.
- * Sensitivity calibrates itself in mouse mode; there is no manual control. */
-
-static float g_aim_anim[4] = { 0.0f, 0.0f, 0.0f, 0.0f };   /* enable, nospread, camera, legit */
-static int   g_aim_lmb = 0;
-static DWORD g_aim_last = 0;
-static int   g_aim_drag = -1;                  /* 0 = fov, 1 = smooth */
-
-static const wchar_t* const bone_name[RR_AIM_GROUP_COUNT] = {
-    L"Head", L"Neck", L"Chest", L"Pelvis", L"Closest",
-    L"Arms", L"Legs", L"Face", L"Hands", L"Feet"
-};
-
-typedef struct { float x, y, w, h; } AIM_RECT;
-
-static AIM_RECT aim_panel(float W, float H) {
-    AIM_RECT r;
-    r.w = 320.0f; r.h = 266.0f;
-    r.x = W - r.w - 24.0f;
-    r.y = 24.0f;
-    if (r.x < 8.0f) r.x = 8.0f;
-    if (r.y + r.h > H - 24.0f) r.y = H - r.h - 24.0f;
-    if (r.y < 8.0f) r.y = 8.0f;
-    return r;
-}
-
-static AIM_RECT aim_row(AIM_RECT s, int k) {
-    AIM_RECT r = s;
-    r.x = s.x + 12.0f;
-    r.w = s.w - 24.0f;
-    r.y = s.y + 32.0f + (float)k * 30.0f;
-    r.h = 26.0f;
-    return r;
-}
-
-static int aim_hit(AIM_RECT r, float x, float y) {
-    return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
-}
-
-/* Slider track occupies the right half of a row. */
-static AIM_RECT aim_track(AIM_RECT row) {
-    AIM_RECT t;
-    t.w = 130.0f; t.h = 6.0f;
-    t.x = row.x + row.w - t.w;
-    t.y = row.y + row.h * 0.5f - t.h * 0.5f;
-    return t;
-}
-
-static void aim_slider_draw(AIM_RECT row, float frac, UINT32 accent,
-                            const wchar_t* label, int value, const wchar_t* unit) {
-    if (g_fmt_l) {
-        D2D1_RECT_F lr = D2D1::RectF(row.x, row.y + 3.0f,
-                                     row.x + 120.0f, row.y + row.h - 3.0f);
-        text_in(label, lr, 0xFFC8D0D8, g_fmt_l);
-    }
-    const AIM_RECT t = aim_track(row);
-    D2D1_ROUNDED_RECT bg = D2D1::RoundedRect(
-        D2D1::RectF(t.x, t.y, t.x + t.w, t.y + t.h), 3.0f, 3.0f);
-    g_brush->SetColor(col(0xFF2A3138, 1.0f));
-    g_d2d_ctx->FillRoundedRectangle(bg, g_brush);
-    if (frac < 0.0f) frac = 0.0f;
-    if (frac > 1.0f) frac = 1.0f;
-    if (frac > 0.001f) {
-        D2D1_ROUNDED_RECT fg = D2D1::RoundedRect(
-            D2D1::RectF(t.x, t.y, t.x + t.w * frac, t.y + t.h), 3.0f, 3.0f);
-        g_brush->SetColor(col(accent | 0xFF000000u, 1.0f));
-        g_d2d_ctx->FillRoundedRectangle(fg, g_brush);
-    }
-    const float kx = t.x + t.w * frac;
-    g_brush->SetColor(col(0xFFF2F6FA, 1.0f));
-    g_d2d_ctx->FillEllipse(
-        D2D1::Ellipse(D2D1::Point2F(kx, t.y + t.h * 0.5f), 6.0f, 6.0f), g_brush);
-    if (g_fmt_r) {
-        wchar_t buf[32];
-        _snwprintf_s(buf, 32, _TRUNCATE, L"%d%s", value, unit);
-        D2D1_RECT_F vr = D2D1::RectF(t.x - 56.0f, row.y + 3.0f,
-                                     t.x - 8.0f, row.y + row.h - 3.0f);
-        text_in(buf, vr, 0xFF9AA4AE, g_fmt_r);
-    }
-}
-
-static void aim_toggle_draw(AIM_RECT row, const wchar_t* label, float t) {
-    if (g_fmt_l) {
-        D2D1_RECT_F lr = D2D1::RectF(row.x, row.y + 3.0f,
-                                     row.x + 160.0f, row.y + row.h - 3.0f);
-        text_in(label, lr, 0xFFC8D0D8, g_fmt_l);
-    }
-    const float pw = 46.0f, ph = 20.0f;
-    const float px = row.x + row.w - pw;
-    const float py = row.y + (row.h - ph) * 0.5f;
-    const float r = (0x33 + (0x39 - 0x33) * t) / 255.0f;
-    const float g = (0x3A + (0xD6 - 0x3A) * t) / 255.0f;
-    const float b = (0x42 + (0x7F - 0x42) * t) / 255.0f;
-    D2D1_COLOR_F tc; tc.r=r; tc.g=g; tc.b=b; tc.a=1.0f;
-    g_brush->SetColor(tc);
-    g_d2d_ctx->FillRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(px, py, px+pw, py+ph), ph*0.5f, ph*0.5f), g_brush);
-    const float kd = ph - 6.0f;
-    const float kx = px + 3.0f + t * (pw - kd - 6.0f);
-    g_brush->SetColor(col(0xFFF2F6FA, 1.0f));
-    g_d2d_ctx->FillEllipse(
-        D2D1::Ellipse(D2D1::Point2F(kx + kd*0.5f, py + ph*0.5f), kd*0.5f, kd*0.5f), g_brush);
-}
-
-static void aim_tick(float W, float H) {
-    const AIM_RECT s = aim_panel(W, H);
-    float mx = 0.0f, my = 0.0f;
-    const int have = ign_cursor(&mx, &my);
-    const int down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-    const int edge = down && !g_aim_lmb;
-    g_aim_lmb = down;
-
-    if (have) {
-        /* rows: 0 enable, 1 bone, 2 fov, 3 smooth, 4 nospread, 5 camera aim,
-         * 6 legit mode */
-        if (edge) {
-            const AIM_RECT r0 = aim_row(s, 0);
-            const AIM_RECT r1 = aim_row(s, 1);
-            const AIM_RECT r4 = aim_row(s, 4);
-            const AIM_RECT r5 = aim_row(s, 5);
-            const AIM_RECT r6 = aim_row(s, 6);
-            if (aim_hit(r0, mx, my)) { g_cfg.aim = !g_cfg.aim; cfg_apply(); cfg_save(); }
-            else if (aim_hit(r4, mx, my)) { g_cfg.nospread = !g_cfg.nospread; cfg_apply(); cfg_save(); }
-            else if (aim_hit(r5, mx, my)) { g_cfg.aim_mode = !g_cfg.aim_mode; cfg_apply(); cfg_save(); }
-            else if (aim_hit(r6, mx, my)) { g_cfg.aim_legit = !g_cfg.aim_legit; cfg_apply(); cfg_save(); }
-            else if (aim_hit(r1, mx, my)) {
-                /* left half cycles back, right half forward */
-                const int dir = (mx < r1.x + r1.w * 0.5f) ? -1 : 1;
-                int b = g_cfg.aim_bone + dir;
-                if (b < 0) b = RR_AIM_GROUP_COUNT - 1;
-                if (b >= RR_AIM_GROUP_COUNT) b = 0;
-                g_cfg.aim_bone = b; cfg_apply(); cfg_save();
-            }
-            else {
-                for (int k = 0; k < 2; ++k) {
-                    const AIM_RECT t = aim_track(aim_row(s, 2 + k));
-                    AIM_RECT grab = t;
-                    grab.y -= 10.0f; grab.h += 20.0f;
-                    grab.x -= 8.0f; grab.w += 16.0f;
-                    if (aim_hit(grab, mx, my)) { g_aim_drag = k; break; }
-                }
-            }
-        }
-        if (g_aim_drag >= 0 && down) {
-            const AIM_RECT t = aim_track(aim_row(s, 2 + g_aim_drag));
-            float f = (mx - t.x) / t.w;
-            if (f < 0.0f) f = 0.0f;
-            if (f > 1.0f) f = 1.0f;
-            if (g_aim_drag == 0) g_cfg.aim_fov = 10 + (int)(f * 290.0f + 0.5f);
-            else                 g_cfg.aim_smooth = 1 + (int)(f * 99.0f);
-            cfg_apply();
-        }
-        if (!down && g_aim_drag >= 0) { g_aim_drag = -1; cfg_save(); }
-    } else if (!down) {
-        g_aim_drag = -1;
-    }
-
-    const DWORD now = GetTickCount();
-    float dt = g_aim_last ? (float)(now - g_aim_last) : 16.0f;
-    g_aim_last = now;
-    if (dt > 100.0f) dt = 100.0f;
-    const float step = dt / 120.0f;
-    const int want[4] = { g_cfg.aim, g_cfg.nospread, g_cfg.aim_mode, g_cfg.aim_legit };
-    for (int k = 0; k < 4; ++k) {
-        const float w = want[k] ? 1.0f : 0.0f;
-        if (g_aim_anim[k] < w) { g_aim_anim[k] += step; if (g_aim_anim[k] > w) g_aim_anim[k] = w; }
-        else if (g_aim_anim[k] > w) { g_aim_anim[k] -= step; if (g_aim_anim[k] < w) g_aim_anim[k] = w; }
-    }
-}
-
-static void aim_draw(float W, float H) {
-    if (!g_d2d_ctx || !g_brush) return;
-    const AIM_RECT s = aim_panel(W, H);
-    D2D1_RECT_F bg = D2D1::RectF(s.x, s.y, s.x + s.w, s.y + s.h);
-    g_brush->SetColor(col(0xE6101418, 1.0f));
-    g_d2d_ctx->FillRectangle(bg, g_brush);
-    g_brush->SetColor(col(0xFF2A3138, 1.0f));
-    g_d2d_ctx->DrawRectangle(bg, g_brush, 1.0f);
-    if (g_fmt_l) {
-        D2D1_RECT_F hr = D2D1::RectF(s.x + 12.0f, s.y + 8.0f, s.x + s.w - 12.0f, s.y + 28.0f);
-        text_in(L"AIM", hr, 0xFF6FE3A8, g_fmt_l);
-    }
-    aim_toggle_draw(aim_row(s, 0), L"Enabled", g_aim_anim[0]);
-
-    /* bone selector */
-    {
-        const AIM_RECT r = aim_row(s, 1);
-        if (g_fmt_l) {
-            D2D1_RECT_F lr = D2D1::RectF(r.x, r.y + 3.0f, r.x + 120.0f, r.y + r.h - 3.0f);
-            text_in(L"Target bone", lr, 0xFFC8D0D8, g_fmt_l);
-        }
-        int b = g_cfg.aim_bone;
-        if (b < 0 || b >= RR_AIM_GROUP_COUNT) b = 0;
-        if (g_fmt_r) {
-            D2D1_RECT_F vr = D2D1::RectF(r.x + 120.0f, r.y + 3.0f, r.x + r.w, r.y + r.h - 3.0f);
-            wchar_t buf[64];
-            _snwprintf_s(buf, 64, _TRUNCATE, L"<  %s  >", bone_name[b]);
-            text_in(buf, vr, 0xFF6FE3A8, g_fmt_r);
-        }
-    }
-
-    aim_slider_draw(aim_row(s, 2), (float)(g_cfg.aim_fov - 10) / 290.0f,
-                    0x39D67F, L"FOV", g_cfg.aim_fov, L"px");
-    aim_slider_draw(aim_row(s, 3), (float)(g_cfg.aim_smooth - 1) / 99.0f,
-                    0x39D67F, L"Smoothing", g_cfg.aim_smooth, L"%");
-    aim_toggle_draw(aim_row(s, 4), L"No spread", g_aim_anim[1]);
-    aim_toggle_draw(aim_row(s, 5), L"Camera aim", g_aim_anim[2]);
-    aim_toggle_draw(aim_row(s, 6), L"Legit mode", g_aim_anim[3]);
-
-    if (g_fmt_l) {
-        D2D1_RECT_F fr = D2D1::RectF(s.x + 12.0f, s.y + s.h - 24.0f,
-                                     s.x + s.w - 12.0f, s.y + s.h - 6.0f);
-        text_in(g_cfg.aim_mode ? L"Camera aim: no mouse input used"
-                               : L"Sensitivity is measured automatically",
-                fr, 0xFF5A646E, g_fmt_l);
-    }
-}
-
-/* The aim ring is a screen-space indicator and does not need a resolved
- * camera. Drawing it before the camera gate keeps it visible on the loading
- * screen and in the lobby, where the old code returned early and the ring
- * silently disappeared even though the switch was on. */
 static void draw_fov_ring(float W, float H) {
     if (!g_cfg.fov_circle || !g_brush || !g_d2d_ctx) return;
     float radius = (float)g_cfg.aim_fov;
     if (radius > H * 0.5f) radius = H * 0.5f;
     if (radius < 4.0f) return;
-    g_brush->SetColor(col(0xB45CC8FF, 1.0f));
+    g_brush->SetColor(col((slot_argb(14) & 0x00FFFFFFu) | 0xB4000000u, 1.0f));
     g_d2d_ctx->DrawEllipse(
         D2D1::Ellipse(D2D1::Point2F(W * 0.5f, H * 0.5f), radius, radius),
         g_brush, 1.2f);
+}
+
+/* Read-only spread display: the yellow ring is the weapon cone at the current
+ * crosshair, the red outer ring adds the movement and airborne penalties. The
+ * values are radians; the pixel radius is an estimate because the panel does
+ * not read the game's FOV field. */
+static void draw_spread(const RR_PLAYER* players, int n, float W, float H) {
+    const RR_PLAYER* local = NULL;
+    float radius, extra;
+    int i;
+
+    if (!g_cfg.show_spread || !g_brush || !g_d2d_ctx) return;
+    for (i = 0; i < n; ++i) {
+        if (players[i].valid && players[i].local && !players[i].is_loot) {
+            local = &players[i];
+            break;
+        }
+    }
+    if (!local || !local->spread_addr || !local->has_spread_data) return;
+
+    radius = tanf(local->spread_value) * H * 0.9f;
+    if (!isfinite(radius) || radius < 3.0f) radius = 3.0f;
+    if (radius > H * 0.45f) radius = H * 0.45f;
+    g_brush->SetColor(col(0xB4FFD24A, 1.0f));
+    g_d2d_ctx->DrawEllipse(
+        D2D1::Ellipse(D2D1::Point2F(W * 0.5f, H * 0.5f), radius, radius),
+        g_brush, 1.2f);
+
+    extra = (local->has_fake_spread_data ? local->spread_move : 0.0f);
+    if (local->has_fake_spread_data && local->spread_air > extra)
+        extra = local->spread_air;
+    radius += tanf(extra) * H * 0.9f;
+    if (radius > H * 0.48f) radius = H * 0.48f;
+    g_brush->SetColor(col(0xB4FF5656, 1.0f));
+    g_d2d_ctx->DrawEllipse(
+        D2D1::Ellipse(D2D1::Point2F(W * 0.5f, H * 0.5f), radius, radius),
+        g_brush, 1.0f);
 }
 
 static void draw_frame(IDXGISwapChain* swap) {
@@ -3217,8 +3502,86 @@ static void draw_frame(IDXGISwapChain* swap) {
 
     if (g_game_hwnd) rr_gate_install(g_game_hwnd);
 
-    n = game_snapshot(players, RR_MAX_PLAYERS, &cam);
-    InterlockedExchange(&g_players_seen, n);
+    {
+        unsigned long long t_snap = prof_ticks();
+        n = game_snapshot(players, RR_MAX_PLAYERS, &cam);
+        unsigned long long snap_elapsed = prof_ticks() - t_snap;
+        g_prof_snap_ticks += snap_elapsed;
+        ++g_prof_snaps;
+        InterlockedExchange(&g_players_seen, n);
+        /* Per-frame roster cost, separate from the discovery pump: a scene
+         * with many bodies reads more transform and rig data, and a stall
+         * here would otherwise be invisible in the pump log. */
+        static DWORD last_snap_log;
+        DWORD snap_ms = g_qpc_freq
+            ? (DWORD)(snap_elapsed * 1000ull / (unsigned long long)g_qpc_freq) : 0;
+        if (snap_ms >= 20) {
+            DWORD now_snap = GetTickCount();
+            if (!last_snap_log || now_snap - last_snap_log >= 2000) {
+                last_snap_log = now_snap;
+                ilog("snap: %lu ms players=%d", (unsigned long)snap_ms, n);
+            }
+        }
+    }
+
+    /* Camera-source diagnostic. The overlay used to project with the
+     * BattleCameraModel pose, which the game updates before Cinemachine renders
+     * the frame; the brain state sampled here is the pose and lens that produced
+     * the picture. dpos/dang show how far apart the two are, and model_fov is
+     * what the old lens path would have used. */
+    {
+        static DWORD camdiag_at;
+        const DWORD camdiag_now = GetTickCount();
+        if (!camdiag_at || camdiag_now - camdiag_at >= 2000) {
+            camdiag_at = camdiag_now;
+            /* Screen-space difference for the nearest body between the brain
+             * pose this build projects with and the model pose the old path
+             * used. A few pixels at range is the visible "floating" marker;
+             * zero means the two sources agree and the offset is elsewhere. */
+            float pdx = 0.0f, pdy = 0.0f;
+            int pid = 0;
+            if (cam.fov_source && cam.model_source) {
+                const RR_PLAYER* best = NULL;
+                float bestd = 1e30f;
+                for (int i = 0; i < n; ++i) {
+                    const RR_PLAYER* p = &players[i];
+                    if (!p->valid || p->local || p->is_vehicle || p->is_loot) continue;
+                    if (!isfinite(p->head.x) || !isfinite(p->head.y) || !isfinite(p->head.z)) continue;
+                    if (p->dist > 0.0f && p->dist < bestd) { bestd = p->dist; best = p; }
+                }
+                if (best) {
+                    float ax = 0.0f, ay = 0.0f, bx = 0.0f, by = 0.0f;
+                    if (game_w2s(&cam, &best->head, (int)W, (int)H, &ax, &ay)) {
+                        RR_CAMERA old = cam;
+                        old.pos = cam.model_pos;
+                        old.fwd = cam.model_fwd;
+                        old.right = cam.model_right;
+                        old.up = cam.model_up;
+                        old.fov = cam.model_fov;   /* the lens the old path used */
+                        old.lens_shift_x = old.lens_shift_y = 0.0f;
+                        if (game_w2s(&old, &best->head, (int)W, (int)H, &bx, &by)) {
+                            pdx = ax - bx;
+                            pdy = ay - by;
+                            pid = best->id;
+                        }
+                    }
+                }
+            }
+            ilog("camdiag: valid=%d pose=%s lens=%s berr=%d fov=%.2f model_fov=%.2f "
+                 "shift=%.4f/%.4f dutch=%.2f gate=%d sensor=%dx%d "
+                 "dpos=%.3f dang=%.2f pos=%.2f/%.2f/%.2f fwd=%.3f/%.3f/%.3f "
+                 "proj=%.1f/%.1f pid=%d",
+                 cam.valid, cam.pose_source ? "brain" : "model",
+                 cam.fov_source ? "brain" : "fallback", cam.brain_err,
+                 (double)cam.fov, (double)cam.model_fov,
+                 (double)cam.lens_shift_x, (double)cam.lens_shift_y,
+                 (double)cam.dutch, cam.gate_fit, cam.sensor_w, cam.sensor_h,
+                 (double)cam.brain_pos_delta, (double)cam.brain_angle_delta,
+                 (double)cam.pos.x, (double)cam.pos.y, (double)cam.pos.z,
+                 (double)cam.fwd.x, (double)cam.fwd.y, (double)cam.fwd.z,
+                 (double)pdx, (double)pdy, pid);
+        }
+    }
 
     g_d2d_ctx->BeginDraw();
     g_d2d_ctx->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -3229,13 +3592,62 @@ static void draw_frame(IDXGISwapChain* swap) {
     {
     }
 
-    /* Aim and anti-aim run on the frame thread with the snapshot this frame
-     * already owns: no second reader, no lock, and the camera and size are the
-     * ones the projection used. Either feature alone needs the call - aim
-     * gating would also silence the anti-aim, which lives in the same worker. */
-    if ((g_cfg.aim || g_cfg.trigger || g_cfg.nospread || g_cfg.rage) &&
+    /* Aim runs on the frame thread with the snapshot this frame already owns:
+     * no second reader, no lock, and the camera and size are the ones the
+     * projection used. */
+    if ((g_cfg.aim || g_cfg.trigger || g_cfg.silent) &&
         cam.valid && n > 0) {
+        /* The shot hook is installed once and stays; arming is a per-frame
+         * flag inside rr_aim, so turning silent aim off never leaves a
+         * half-patched call behind. */
+        if (g_cfg.silent && g_cfg.code_patches) game_silent_hook_install();
         rr_aim_update(players, n, &cam, (int)W, (int)H);
+        /* Stance summary, throttled. The ignore-dead and ignore-prone switches
+         * depend on replicated state that cannot be exercised offline; this
+         * line proves in the field whether the flags are being resolved or
+         * whether a bad phase/health read is filtering every body. */
+        {
+            static DWORD stance_log_at;
+            const DWORD stance_now = GetTickCount();
+            if (stance_now - stance_log_at >= 3000) {
+                stance_log_at = stance_now;
+                int bodies = 0, dead = 0, knocked = 0, prone = 0, unknown = 0;
+                for (int i = 0; i < n; ++i) {
+                    const RR_PLAYER* p = &players[i];
+                    if (!p->valid || p->is_vehicle || p->is_loot || p->local) continue;
+                    ++bodies;
+                    if (p->dead || p->health == 0) ++dead;
+                    if (p->knocked) ++knocked;
+                    if (p->prone == 1) ++prone;
+                    else if (p->prone < 0) ++unknown;
+                }
+                ilog("stance: bodies=%d dead=%d knocked=%d prone=%d unknown=%d sw_prone=%d sw_dead=%d",
+                     bodies, dead, knocked, prone, unknown,
+                     g_cfg.ign_prone, g_cfg.ign_dead);
+                /* Per-body evidence, bounded. ks is the tri-state classifier
+                 * (-1 unknown, 0 not down, 1 down), src is RR_DOWN_SRC_* and
+                 * the timers are the raw replicated end values. This is what
+                 * separates a real knockout from a car-hit ragdoll in the
+                 * field. Bodies the classifier flagged are printed first so a
+                 * down body is never pushed out of the window by eight healthy
+                 * ones ahead of it in roster order. */
+                int shown = 0;
+                for (int pass = 0; pass < 2 && shown < 8; ++pass) {
+                    for (int i = 0; i < n && shown < 8; ++i) {
+                        const RR_PLAYER* p = &players[i];
+                        if (!p->valid || p->is_vehicle || p->is_loot || p->local) continue;
+                        const int evidence = p->knocked != 0 || p->knocked_src != 0;
+                        if (pass == 0 && !evidence) continue;
+                        if (pass == 1 && evidence) continue;
+                        ++shown;
+                        ilog("stance body: id=%d k=%d ks=%d src=0x%X ko=%lld rv=%lld kd=%lld pr=%d hp=%d dead=%d d=%.1f inv=%d",
+                             (int)p->id, p->knocked, p->knocked_state, p->knocked_src,
+                             (long long)p->ko_end, (long long)p->rv_end, (long long)p->kd_end,
+                             p->prone, p->health, p->dead, (double)p->dist, p->inveh);
+                    }
+                }
+            }
+        }
         /* Instant-lock diagnostics, throttled: what the loop picked, how far off
          * it was, what it asked SendInput for and what it has learned about this
          * game's sensitivity and axis directions. Six lines a second while the
@@ -3255,6 +3667,16 @@ static void draw_frame(IDXGISwapChain* swap) {
                  cam_hook < 0 ? "image mismatch; mouse aim fallback"
                               : "not attempted yet");
         }
+        static int silent_hook_last = -2;
+        const int silent_hook = game_silent_hook_state();
+        if (g_cfg.silent && silent_hook != silent_hook_last) {
+            silent_hook_last = silent_hook;
+            ilog("silent: hook=%d (%s)", silent_hook,
+                 silent_hook == 2 ? "shot redirect applied" :
+                 silent_hook == 1 ? "hook installed, waiting for a shot" :
+                 silent_hook < 0 ? "image/call mismatch; shots stay untouched"
+                                 : "not attempted yet");
+        }
         static unsigned aim_log_at;
         RR_AIM_FRAME af;
         rr_aim_frame_stats(&af);
@@ -3268,11 +3690,42 @@ static void draw_frame(IDXGISwapChain* swap) {
                  (double)af.dpc, af.cal, af.cal_samples, af.latency,
                  (double)af.fov);
         }
-        static int nospread_last = -1;
-        const int nsw = rr_nospread_writes();
-        if (nsw != nospread_last) {
-            nospread_last = nsw;
-            ilog("nospread: carriers zeroed=%d", nsw);
+        if (g_cfg.silent) {
+            RR_SILENT_FRAME sf;
+            rr_silent_frame_stats(&sf);
+            static unsigned silent_log_at;
+            if (sf.armed && (now_frame - silent_log_at) >= 60) {
+                silent_log_at = now_frame;
+                ilog("silent: armed id=%d head=%d body=%d pct=%d fov=%d key=%d held=%d in_fov=%d "
+                     "pred=%u/%u/%u fb=%u snap=%u/%u/%u sfb=%u auto=%u age=%u",
+                     (int)sf.id, sf.have_head, sf.have_body, sf.head_pct,
+                     g_cfg.aim_fov, g_cfg.aim_key, sf.key_held, sf.in_fov,
+                     sf.shots, sf.head_shots, sf.body_shots, sf.fallbacks,
+                     sf.input_shots, sf.input_head_shots, sf.input_body_shots,
+                     sf.input_fallbacks, sf.auto_shots, sf.age_ms);
+            }
+        }
+        /* A held aim key with no pick is the case that used to be invisible:
+         * log the candidate flags so a filter or an unreachable body can be
+         * told apart from a missing snapshot. */
+        if (!af.picked && g_cfg.aim &&
+            (GetAsyncKeyState(g_cfg.aim_key) & 0x8000) != 0) {
+            static unsigned miss_log_at;
+            if (now_frame - miss_log_at >= 60) {
+                miss_log_at = now_frame;
+                int shown = 0;
+                for (int i = 0; i < n && shown < 8; ++i) {
+                    const RR_PLAYER* p = &players[i];
+                    if (!p->valid || p->is_vehicle || p->is_loot || p->local) continue;
+                    ++shown;
+                    ilog("aim miss: id=%d d=%.1f dead=%d hp=%d k=%d ks=%d src=0x%X pr=%d rel=0x%X hid=%d inv=%d role='%s'",
+                         (int)p->id, (double)p->dist, p->dead, p->health,
+                         p->knocked, p->knocked_state, p->knocked_src, p->prone,
+                         p->relationships,
+                         p->hidden_in_object, p->inveh, p->role);
+                }
+                if (!shown) ilog("aim miss: no candidates n=%d", n);
+            }
         }
     } else {
         rr_aim_update(NULL, 0, NULL, 0, 0);
@@ -3303,6 +3756,16 @@ static void draw_frame(IDXGISwapChain* swap) {
     {
         BR_Config* br = br_get();
         const float maxm = g_cfg.max_dist / 100.0f;
+        /* Skip reasons are logged at most every three seconds. A body that
+         * enforces never draws a box has exactly one reason: dead/hp0 (a
+         * misread corpse), hidden (a wrong hide inference), rel (party or
+         * police relationship), role (category switch) or dist (range). The
+         * evidence line turns each of those into a field observation. */
+        static DWORD esp_diag_at;
+        const DWORD esp_now = GetTickCount();
+        const int esp_diag = esp_now - esp_diag_at >= 3000;
+        int esp_drawn = 0, esp_skipped = 0, esp_diag_lines = 0;
+        if (esp_diag) esp_diag_at = esp_now;
 
         for (i = 0; i < n && g_cfg.esp; ++i) {
             RR_PLAYER* p = &players[i];
@@ -3310,13 +3773,42 @@ static void draw_frame(IDXGISwapChain* swap) {
             float hx, hy, fx, fy, boxw, boxh, bx, by;
             UINT32 rgb;
             const char* role_label;
+            const char* skip = NULL;
 
-            if (!p->valid || p->dead || p->health == 0 || p->is_loot || p->is_vehicle || p->local) continue;
-            if (p->hidden_in_object == 1) continue;
-            if (!isfinite(p->dist) || p->dist > maxm) continue;
-            if (!rr_category_allowed(p->role, br->show_cops, br->show_robbers,
-                                     br->show_civilians, br->show_prisoners,
-                                     br->show_npcs)) continue;
+            if (!p->valid || p->is_loot || p->is_vehicle) continue;
+            /* The local body is drawn only when "Show own character" is on,
+             * exactly like the shared renderer. It is not a skip reason: the
+             * switch is the user's choice, not a misread filter. */
+            if (p->local && !br->show_self) continue;
+
+            if (p->dead) skip = "dead";
+            /* A knocked-out body is alive and is drawn in its own colour, so
+             * zero health must only hide a corpse whose IsDead flag has not
+             * replicated, not a downed player waiting for a revive. */
+            else if (p->health == 0 && !p->knocked) skip = "hp0";
+            else if (p->hidden_in_object == 1) skip = "hidden";
+            else if (!isfinite(p->dist) || p->dist > maxm) skip = "dist";
+            else if (!rr_relationship_allowed(p->relationships, br->show_clan,
+                                              br->show_police, br->show_party)) skip = "rel";
+            else if (p->is_npc && !br->show_npcs) skip = "npc";
+            else if (!rr_category_allowed(p->role, br->show_cops, br->show_robbers,
+                                          br->show_civilians, br->show_prisoners,
+                                          br->show_npcs)) skip = "role";
+            if (skip) {
+                if (esp_diag && strcmp(skip, "dist") != 0 && esp_diag_lines < 6) {
+                    ++esp_diag_lines;
+                    ilog("esp skip: id=%d reason=%s d=%.1f hp=%d dead=%d hid=%d rel=0x%X inv=%d role='%s'",
+                         (int)p->id, skip, (double)p->dist, p->health, p->dead,
+                         p->hidden_in_object, p->relationships, p->inveh, p->role);
+                }
+                if (strcmp(skip, "dist") != 0) ++esp_skipped;
+                continue;
+            }
+            ++esp_drawn;
+            /* Labels have their own range: boxes and the skeleton can stay on
+             * at distance while the text stack is culled. */
+            const int text_on =
+                rr_esp_labels_visible(p->dist, g_cfg.esp_text_dist);
 
             /* A seated body is shorter than the standing estimate, and its rig
              * may not have resolved on this frame. Keep the head inside the
@@ -3332,8 +3824,32 @@ static void draw_frame(IDXGISwapChain* swap) {
             hx = hy = fx = fy = NAN;
             int head_ok = game_w2s(&cam, &top, (int)W, (int)H, &hx, &hy);
             int feet_ok = game_w2s(&cam, &p->pos, (int)W, (int)H, &fx, &fy);
-            if ((!head_ok && !feet_ok) || !isfinite(hx) || !isfinite(hy) ||
-                !isfinite(fx) || !isfinite(fy)) continue;
+            if (!head_ok && !feet_ok) continue;
+            if (!isfinite(hx) || !isfinite(hy) || !isfinite(fx) || !isfinite(fy)) {
+                /* Exactly one anchor is on the far side of the camera plane
+                 * (the camera is inside the body, or a seated rig's head is
+                 * behind it). game_w2s leaves that anchor NaN instead of
+                 * writing clipped coordinates, so rebuild it from the visible
+                 * one with the perspective scale. Without this the whole box
+                 * blinked off for one nearby player. */
+                float fl = sqrtf(cam.fwd.x * cam.fwd.x + cam.fwd.y * cam.fwd.y +
+                                 cam.fwd.z * cam.fwd.z);
+                float depth = fl > 1e-6f
+                    ? ((p->pos.x - cam.pos.x) * cam.fwd.x +
+                       (p->pos.y - cam.pos.y) * cam.fwd.y +
+                       (p->pos.z - cam.pos.z) * cam.fwd.z) / fl
+                    : 0.0f;
+                float tan_half = tanf(cam.fov * 3.14159265f / 360.0f);
+                float ppm = (depth > 0.05f && tan_half > 1e-6f)
+                    ? (float)H * 0.5f / (tan_half * depth) : 0.0f;
+                float span = ppm * (p->inveh ? 1.45f : 1.75f);
+                if (!isfinite(span) || span < 2.0f) span = 2.0f;
+                if (isfinite(fx) && isfinite(fy)) {
+                    if (!isfinite(hx) || !isfinite(hy)) { hx = fx; hy = fy - span; }
+                } else if (isfinite(hx) && isfinite(hy)) {
+                    fx = hx; fy = hy + span;
+                } else continue;
+            }
             boxh = fabsf(fy - hy);
             if (!isfinite(boxh)) continue;
             /* Far players are only a few pixels tall; the old 7 px floor hid
@@ -3361,7 +3877,7 @@ static void draw_frame(IDXGISwapChain* swap) {
             if (boxw < 5.0f) boxw = 5.0f;
 
             ++shown;
-            rgb = color_for(p);
+            rgb = (p->prone == 1 || p->knocked == 1) ? slot_argb(5) : color_for(p);
             if (g_cfg.boxes) {
                 D2D1_RECT_F r;
                 r.left = bx - boxw * 0.5f;
@@ -3369,7 +3885,7 @@ static void draw_frame(IDXGISwapChain* swap) {
                 r.right = bx + boxw * 0.5f;
                 r.bottom = by + boxh;
                 g_brush->SetColor(col(rgb, 1.0f));
-                g_d2d_ctx->DrawRectangle(r, g_brush, 1.6f);
+                g_d2d_ctx->DrawRectangle(r, g_brush, (float)g_cfg.line_w);
             }
             if (g_cfg.skeleton && p->nbones && rr_esp_labels_visible(p->dist, br->skel_distance))
                 draw_skeleton(p, &cam, (int)W, (int)H, rr_skeleton_fade(rgb, p->dist));
@@ -3386,37 +3902,49 @@ static void draw_frame(IDXGISwapChain* swap) {
                 g_brush->SetColor(col(rr_health_color(frac) | 0xFF000000u, 1.0f));
                 bar.top = by + boxh * (1.0f - frac);
                 g_d2d_ctx->FillRectangle(bar, g_brush);
-                if (p->armor > 0) {
-                    bar.left = bar.right + 1.5f;
-                    bar.right = bar.left + 3.0f;
-                    bar.top = by;
-                    g_brush->SetColor(col(0xFF5AA0FF, 0.85f));
-                    g_d2d_ctx->FillRectangle(bar, g_brush);
-                }
             }
 
-            g_brush->SetColor(col(rgb, 0.9f));
-            g_d2d_ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(hx, hy), 2.4f, 2.4f), g_brush);
+            /* Armor is its own marker: the bar belongs to health, but the
+             * shield stays readable when the health bar is off. */
+            if (g_cfg.show_armor && p->armor > 0) {
+                D2D1_RECT_F ab;
+                ab.left = bx + boxw * 0.5f + 3.0f;
+                ab.right = ab.left + 3.0f;
+                ab.top = by + 1.0f;
+                ab.bottom = by + 11.0f;
+                g_brush->SetColor(col(slot_argb(9), 0.9f));
+                g_d2d_ctx->FillRectangle(ab, g_brush);
+            }
 
-            if (g_cfg.names && p->name[0]) {
+            if (g_cfg.show_head) {
+                g_brush->SetColor(col(rgb, 0.9f));
+                g_d2d_ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(hx, hy), 2.4f, 2.4f), g_brush);
+            }
+
+            if (text_on && g_cfg.names && p->name[0]) {
                 wchar_t wname[RR_NAME_MAX];
                 narrow_to_wide(p->name, wname, RR_NAME_MAX);
                 if (wname[0])
                     hud_push((p->addr << 1), wname, hx, hy - 15.0f, 260.0f,
-                             floorf(p->dist) * 2.0f, rgb);
+                             floorf(p->dist) * 2.0f, slot_argb(6));
             }
 
-            role_label = rr_esp_role_label(p->role);
-            if (g_cfg.distance || role_label || p->weapon[0]) {
+            role_label = g_cfg.esp_role_label ? rr_esp_role_label(p->role) : NULL;
+            if (text_on && (g_cfg.distance || role_label ||
+                            (g_cfg.show_weapon && p->weapon[0]) ||
+                            (g_cfg.show_crouch && p->crouch == 1))) {
                 wchar_t meta[192], wrole[24], wweap[64];
                 const wchar_t* gap;
+                UINT32 meta_rgb;
                 wrole[0] = wweap[0] = 0;
                 if (role_label) narrow_to_wide(role_label, wrole, 24);
-                if (p->weapon[0]) {
+                if (g_cfg.show_weapon && p->weapon[0]) {
                     char wbuf[96];
-                    rr_format_weapon_label(p->weapon, 1, wbuf, sizeof wbuf);
+                    rr_format_weapon_label(p->weapon, g_cfg.esp_weapon_mk, wbuf, sizeof wbuf);
                     narrow_to_wide(wbuf, wweap, 64);
                 }
+                if (g_cfg.show_crouch && p->crouch == 1)
+                    wcscpy_s(wrole, 24, L"CROUCH");
                 gap = (wrole[0] && wweap[0]) ? L"  " : L"";
                 if (g_cfg.distance && (wrole[0] || wweap[0]))
                     _snwprintf_s(meta, 192, _TRUNCATE, L"%s%s%s  %.0fm",
@@ -3425,11 +3953,18 @@ static void draw_frame(IDXGISwapChain* swap) {
                     _snwprintf_s(meta, 192, _TRUNCATE, L"%.0fm", (double)p->dist);
                 else
                     _snwprintf_s(meta, 192, _TRUNCATE, L"%s%s%s", wrole, gap, wweap);
+                meta_rgb = (wrole[0] || wweap[0]) ? slot_argb(7) : slot_argb(8);
                 if (meta[0])
                     hud_push((p->addr << 1) | 1u, meta, bx, by + boxh + 2.0f, 300.0f,
-                             floorf(p->dist) * 2.0f + 1.0f, 0xFFD8DEE9);
+                             floorf(p->dist) * 2.0f + 1.0f, meta_rgb);
             }
         }
+        if (g_cfg.esp && esp_diag)
+            ilog("esp: n=%d drawn=%d skipped=%d range=%.0fm sw_cops=%d sw_robbers=%d sw_civ=%d sw_prison=%d sw_npcs=%d sw_rel=0x%X",
+                 n, esp_drawn, esp_skipped, (double)maxm, br->show_cops, br->show_robbers,
+                 br->show_civilians, br->show_prisoners, br->show_npcs,
+                 (br->show_clan ? RR_REL_CLAN : 0) | (br->show_police ? RR_REL_POLICE : 0) |
+                 (br->show_party ? RR_REL_PARTY : 0));
     }
 
     hud_place_and_draw(players, n, W, H);
@@ -3438,6 +3973,7 @@ static void draw_frame(IDXGISwapChain* swap) {
      * the ring shows exactly the zone the aim can acquire from. It belongs to
      * the visuals tab and stays visible whether aim is currently enabled. */
     draw_fov_ring(W, H);
+    draw_spread(players, n, W, H);
 
     if (g_cfg.radar) draw_radar(players, n, &cam, W, H);
 
@@ -3461,6 +3997,7 @@ static void on_present(IDXGISwapChain* swap) {
         DWORD now = GetTickCount();
         if (!last_los || now - last_los >= 40) {
             last_los = now;
+            unsigned long long t_los = prof_ticks();
             __try {
                 rr_los_pump();
             } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -3470,14 +4007,20 @@ static void on_present(IDXGISwapChain* swap) {
                     ilog("los: exception 0x%08lX", GetExceptionCode());
                 }
             }
+            g_prof_los_ticks += prof_ticks() - t_los;
+            ++g_prof_los_calls;
         }
     }
     __try {
         g_swap = swap;
+        unsigned long long t_draw = prof_ticks();
         draw_frame(swap);
+        g_prof_draw_ticks += prof_ticks() - t_draw;
+        ++g_prof_frames;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         ilog("draw: exception 0x%08lX, overlay disabled", GetExceptionCode());
         InterlockedExchange(&g_draw_on, 0);
+        if (g_menu_open) menu_close_panel();
     }
     /* Counted here, not in draw_frame: the heartbeat must show that Present is
      * firing even when the overlay bails for a target it cannot draw on. */
@@ -3525,6 +4068,60 @@ static int in_module(const void* p, HMODULE mod) {
     return (const unsigned char*)p >= b && (const unsigned char*)p < b + nt->OptionalHeader.SizeOfImage;
 }
 
+/* A stub is jmp qword ptr [rip+0] <target>: 14 bytes, position independent, no
+ * register touched. The cave is a run of int3 padding between functions in
+ * dxgi's executable section - compiler alignment filler that no caller reaches. */
+static unsigned char* dxgi_code_cave(size_t need) {
+    HMODULE mod = GetModuleHandleW(L"dxgi.dll");
+    const unsigned char* b;
+    const IMAGE_DOS_HEADER* dos;
+    const IMAGE_NT_HEADERS* nt;
+    const IMAGE_SECTION_HEADER* s;
+    unsigned i;
+    int pass;
+
+    if (!mod) return NULL;
+    b = (const unsigned char*)mod;
+    dos = (const IMAGE_DOS_HEADER*)b;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return NULL;
+    nt = (const IMAGE_NT_HEADERS*)(b + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return NULL;
+    /* .text is the section every legitimate Present pointer lives in; the CFG
+     * thunk page is executable too but is referenced by the loader, so it is
+     * only a fallback. */
+    for (pass = 0; pass < 2; ++pass) {
+        s = IMAGE_FIRST_SECTION(nt);
+        for (i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++s) {
+            unsigned char* p;
+            size_t off;
+
+            if (!(s->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+            if (s->Misc.VirtualSize < need) continue;
+            if (pass == 0 && memcmp(s->Name, ".text", 5) != 0) continue;
+            p = (unsigned char*)b + s->VirtualAddress;
+            for (off = 0; off + need <= s->Misc.VirtualSize; off += 16) {
+                size_t k = 0;
+                while (k < need && p[off + k] == 0xCC) ++k;
+                if (k == need) return p + off;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void* make_stub(unsigned char* cave, void* target) {
+    unsigned char stub[14] = {0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    DWORD old = 0, tmp = 0;
+
+    if (!cave || !target) return NULL;
+    memcpy(stub + 6, &target, sizeof target);
+    if (!VirtualProtect(cave, sizeof stub, PAGE_EXECUTE_READWRITE, &old)) return NULL;
+    memcpy(cave, stub, sizeof stub);
+    FlushInstructionCache(GetCurrentProcess(), cave, sizeof stub);
+    VirtualProtect(cave, sizeof stub, old, &tmp);
+    return cave;
+}
+
 /* Unity caches the swapchain's method pointers when it creates the device, so a
  * straight vtable swap can miss every frame. Walk the process once and redirect
  * every aligned pointer that still equals the real Present/Present1 into the
@@ -3540,6 +4137,7 @@ static int in_module(const void* p, HMODULE mod) {
 static int sweep_present_refs(int verbose) {
     static unsigned char* g_sweep_buf;
     const unsigned char* self = (const unsigned char*)g_hinst;
+    const unsigned char* self_end = self + (size_t)g_self_span;
     unsigned char* cursor = NULL;
     MEMORY_BASIC_INFORMATION mbi;
     uint64_t want[2];
@@ -3548,8 +4146,19 @@ static int sweep_present_refs(int verbose) {
 
     want[0] = (uint64_t)(uintptr_t)g_present_orig;
     want[1] = (uint64_t)(uintptr_t)g_present1_orig;
-    repl[0] = (void*)present_hook;
-    repl[1] = (void*)present1_hook;
+    /* Redirect into dxgi's own cave, never into this image: whatever table the
+     * game caches the method in, the value it holds stays inside dxgi. */
+    repl[0] = g_present_stub ? g_present_stub : (void*)present_hook;
+    repl[1] = g_present1_stub ? g_present1_stub : (void*)present1_hook;
+
+    /* The pass rewrites every word equal to the real Present pointer, and the
+     * payload's own globals hold exactly those values. Without the span the
+     * sweep cannot tell its own .data from the game's, so it must not run: a
+     * miss there turns the pass-through pointer into the hook and recurses. */
+    if (!g_self_span) {
+        ilog("sweep: own image span unknown, skipped");
+        return 0;
+    }
 
     if (!g_sweep_buf)
         g_sweep_buf = (unsigned char*)VirtualAlloc(NULL, SWEEP_CHUNK,
@@ -3569,7 +4178,8 @@ static int sweep_present_refs(int verbose) {
             (mbi.Type == MEM_IMAGE || mbi.Type == MEM_PRIVATE) &&
             (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY)) &&
             !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
-            !(self && base <= self && self < next)) {
+            !(self && (g_self_span ? (base < self_end && next > self)
+                                   : (base <= self && self < next)))) {
             for (off = 0; off + sizeof(uint64_t) <= mbi.RegionSize; off += SWEEP_CHUNK) {
                 size_t chunk = mbi.RegionSize - off;
                 size_t got = 0;
@@ -3627,9 +4237,9 @@ static int hook_install(void) {
     wc.cbSize = sizeof wc;
     wc.lpfnWndProc = DefWindowProcW;
     wc.hInstance = GetModuleHandleW(NULL);
-    wc.lpszClassName = L"rr_int_sink";
+    wc.lpszClassName = L"PresentSink";
     RegisterClassExW(&wc);
-    hwnd = CreateWindowExW(0, L"rr_int_sink", L"rr_int_sink", WS_POPUP,
+    hwnd = CreateWindowExW(0, L"PresentSink", L"PresentSink", WS_POPUP,
                            0, 0, 8, 8, NULL, NULL, wc.hInstance, NULL);
     if (!hwnd) { ilog("hook: sink window failed (%lu)", GetLastError()); return 0; }
 
@@ -3659,10 +4269,28 @@ static int hook_install(void) {
     {
         HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
         int has_present1 = in_module((const void*)g_present1_orig, dxgi);
+        unsigned char* cave = dxgi_code_cave(14 * 3);
+        void* p_present;
+        void* p_present1;
+        void* p_resize;
+
+        if (cave) {
+            g_present_stub = make_stub(cave, (void*)present_hook);
+            if (has_present1) g_present1_stub = make_stub(cave + 14, (void*)present1_hook);
+            g_resize_stub = make_stub(cave + 28, (void*)resize_hook);
+            ilog("hook: cave %p stubs %p/%p/%p", (void*)cave, g_present_stub,
+                 g_present1_stub, g_resize_stub);
+        } else {
+            ilog("hook: no dxgi cave, hooks stay in this image");
+        }
+        p_present  = g_present_stub ? g_present_stub : (void*)present_hook;
+        p_present1 = g_present1_stub ? g_present1_stub : (void*)present1_hook;
+        p_resize   = g_resize_stub ? g_resize_stub : (void*)resize_hook;
+
         if (VirtualProtect(g_vt, 0x200, PAGE_EXECUTE_READWRITE, &oldp)) {
-            g_vt[8] = (void*)present_hook;
-            g_vt[13] = (void*)resize_hook;
-            if (has_present1) g_vt[22] = (void*)present1_hook;
+            g_vt[8] = p_present;
+            g_vt[13] = p_resize;
+            if (has_present1) g_vt[22] = p_present1;
             VirtualProtect(g_vt, 0x200, oldp, &oldp);
         } else {
             ilog("hook: VirtualProtect on the swapchain vtable failed (%lu)", GetLastError());
@@ -3672,8 +4300,8 @@ static int hook_install(void) {
             return 0;
         }
         ilog("hook: Present %p => %p, Present1 %p => %p%s (vtable %p)",
-             (void*)g_present_orig, (void*)present_hook, (void*)g_present1_orig,
-             (void*)present1_hook, has_present1 ? "" : " [skipped: not in dxgi]", (void*)g_vt);
+             (void*)g_present_orig, p_present, (void*)g_present1_orig,
+             p_present1, has_present1 ? "" : " [skipped: not in dxgi]", (void*)g_vt);
     }
 
     swap->Release();
@@ -3706,11 +4334,14 @@ static void crt_thread_attach(HINSTANCE mod) {
  * no per-thread data yet: a missing marker then means the line above it never
  * ran, and the line above it cannot be the logger's fault. */
 static void raw_mark(const char* what) {
-    HANDLE h = CreateFileA("C:\\Users\\Public\\rr_int.raw", FILE_APPEND_DATA,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, NULL);
+    char path[512];
+    HANDLE h;
     DWORD wrote = 0;
     size_t n = strlen(what);
+    artifact_path("rr_int.raw", path, sizeof path);
+    h = CreateFileA(path, FILE_APPEND_DATA,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return;
     WriteFile(h, what, (DWORD)n, &wrote, NULL);
     WriteFile(h, "\r\n", 2, &wrote, NULL);
@@ -3748,6 +4379,7 @@ static int   g_game_inited = 0;
 static DWORD g_last_key_poll = 0;
 static DWORD g_last_beat = 0;
 static DWORD g_last_auto = 0;
+static int   g_insta_hits = 0;   /* cells completed by the insta-loot tick */
 static int   g_auto_ok = 0;
 static int   g_auto_skip = 0;
 static int   g_interact_down = 0;
@@ -3759,6 +4391,10 @@ static DWORD g_interact_at = 0;
  * not, waits for the first frame. */
 static void init_once(void) {
     int i;
+    {
+        LARGE_INTEGER f;
+        if (QueryPerformanceFrequency(&f)) g_qpc_freq = f.QuadPart;
+    }
 
     raw_mark("init: entered");
     ilog("==== rr_int attached pid=%u image=%p ====",
@@ -3777,14 +4413,15 @@ static void init_once(void) {
     cfg_load();
     raw_mark("init: config loaded");
     ilog("cfg: esp=%d boxes=%d names=%d skel=%d health=%d dist=%d range=%d "
-         "aim=%d aimkey=%d fov=%d smooth=%d bone=%d aimdist=%d aimmode=%d trig=%d recoil=%d "
-         "aa=%d aamode=%d aaspd=%d aarange=%d aakey=%d "
+         "aim=%d aimkey=%d fov=%d smooth=%d bone=%d aimdist=%d aimmode=%d trig=%d "
+         "nearest=%d body=%d silent=%d shead=%d sfire=%d codepatches=%d "
          "menu_key=%d insert_key=%d",
          g_cfg.esp, g_cfg.boxes, g_cfg.names, g_cfg.skeleton, g_cfg.health,
          g_cfg.distance, g_cfg.max_dist, g_cfg.aim, g_cfg.aim_key, g_cfg.aim_fov,
          g_cfg.aim_smooth, g_cfg.aim_bone, g_cfg.aim_dist, g_cfg.aim_mode, g_cfg.trigger,
-         g_cfg.norecoil, g_cfg.aa, g_cfg.aa_mode, g_cfg.aa_speed, g_cfg.aa_range,
-         g_cfg.aa_key, g_cfg.menu_key, g_cfg.insert_key);
+         g_cfg.aim_nearest_target, g_cfg.aim_nearest_body,
+         g_cfg.silent, g_cfg.silent_head, g_cfg.silent_fire_ms, g_cfg.code_patches,
+         g_cfg.menu_key, g_cfg.insert_key);
     ilog("cfg: radar=%d range=%d radarloot=%d | loot=%d nodes=%d cont=%d doors=%d "
          "drop=%d veh=%d price=%d | autoloot=%d lootrange=%d key=%d",
          g_cfg.radar, g_cfg.radar_range, g_cfg.radar_loot, g_cfg.loot,
@@ -3848,6 +4485,10 @@ static void maint_tick(void) {
         if (key && !g_toggle_edge) {
             LONG v = InterlockedCompareExchange(&g_draw_on, 1, 1) ? 0 : 1;
             InterlockedExchange(&g_draw_on, v);
+            /* The menu tick only runs on drawing frames. Leaving the panel
+             * open with the overlay off would keep the input gate installed
+             * and the game unable to receive input, so close it here. */
+            if (!v && g_menu_open) menu_close_panel();
             ilog("hotkey: drawing %s", v ? "on" : "off");
         }
         g_toggle_edge = key;
@@ -3886,6 +4527,12 @@ static void maint_tick(void) {
         g_interact_down = 0;
     }
 
+    /* Insta loot is independent of the vacuum: the reveal fast-forward has to
+     * tick every frame while a container is open, whether or not auto loot is
+     * moving anything. */
+    if (g_cfg.insta_loot && !g_menu_open && rr_loot_insta_tick())
+        ++g_insta_hits;
+
     if (now - g_last_beat < 500) return;
     g_last_beat = now;
     ++g_beat;
@@ -3900,11 +4547,27 @@ static void maint_tick(void) {
         ilog("beat frames=%ld players=%ld draw=%ld | %s",
              (long)g_frames, (long)g_players_seen,
              (long)InterlockedCompareExchange(&g_draw_on, 1, 1), status);
+        if (g_qpc_freq && g_prof_frames) {
+            const double to_ms = 1000.0 / (double)g_qpc_freq;
+            ilog("prof: frames=%u snap=%.2fms draw=%.2fms los=%.2fms text=%.1f/f loot=%.1f/f",
+                 g_prof_frames,
+                 (double)g_prof_snap_ticks * to_ms / (double)(g_prof_snaps ? g_prof_snaps : 1),
+                 (double)g_prof_draw_ticks * to_ms / (double)g_prof_frames,
+                 (double)g_prof_los_ticks * to_ms / (double)(g_prof_los_calls ? g_prof_los_calls : 1),
+                 (double)g_prof_text_builds / (double)g_prof_frames,
+                 (double)g_prof_loot_labels / (double)g_prof_frames);
+        }
+        g_prof_snap_ticks = g_prof_draw_ticks = g_prof_los_ticks = 0;
+        g_prof_frames = g_prof_snaps = g_prof_los_calls = 0;
+        g_prof_text_builds = g_prof_loot_labels = 0;
         if (g_cfg.autoloot)
             ilog("loot: auto ok=%d skip=%d near=%d range=%dm",
                  g_auto_ok, g_auto_skip, g_interact_near, g_cfg.autoloot_range);
+        if (g_cfg.insta_loot)
+            ilog("loot: insta cells=%d", g_insta_hits);
         g_auto_ok = 0;
         g_auto_skip = 0;
+        g_insta_hits = 0;
     }
 }
 
@@ -3918,6 +4581,16 @@ extern "C" __declspec(dllexport) BOOL APIENTRY DllMain(HMODULE mod, DWORD reason
         _set_invalid_parameter_handler(invalid_parameter_handler);
         raw_mark("dll: cs ready");
         g_hinst = mod;
+        {
+            const unsigned char* b = (const unsigned char*)mod;
+            const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)b;
+            if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+                const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(b + dos->e_lfanew);
+                if (nt->Signature == IMAGE_NT_SIGNATURE)
+                    g_self_span = nt->OptionalHeader.SizeOfImage;
+            }
+            raw_mark("dll: span recorded");
+        }
         raw_mark("dll: td init ->");
         rr_td_init();
         rr_mem_ok_provider(rr_td_ok);

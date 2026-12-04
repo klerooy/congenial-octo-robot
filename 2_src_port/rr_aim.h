@@ -66,7 +66,37 @@ typedef struct {
 } RR_AIM_FRAME;
 
 void rr_aim_frame_stats(RR_AIM_FRAME* out);
-int  rr_nospread_writes(void);
+
+/* Silent aim: the worker publishes the head and chest of one locked target and
+ * the shot hook redirects the outgoing direction to one of them. The choice is
+ * made per shot from silent_head, not per frame, so a 90/10 split stays a
+ * 90/10 split at any frame rate. */
+typedef struct {
+    int      armed;
+    uint64_t addr;
+    int32_t  id;
+    int      have_head, have_body;
+    int      head_pct;
+    RR_V3    head, body;
+    unsigned age_ms;
+    unsigned shots, head_shots, body_shots, fallbacks;
+    /* Input-snapshot path: the server shot is rewritten from the same pair.
+     * input_* counts only snapshots that actually carried IsShotInput. */
+    unsigned input_shots, input_head_shots, input_body_shots, input_fallbacks;
+    unsigned auto_shots;
+    int      key_held, in_fov;
+} RR_SILENT_FRAME;
+void rr_silent_frame_stats(RR_SILENT_FRAME* out);
+/* Rewrite dir to point from the shot origin at the current silent target.
+ * Returns 0 and leaves dir untouched when silent aim is off, the target is
+ * stale, or neither point is usable. Called from the shot path. */
+int rr_silent_direction(const float origin[3], float dir[3]);
+/* Patch one outgoing BattleInputData snapshot after TryGetInputData filled it.
+ * Only a shot tick is touched: Lx/Ly become the silent angles, the look-input
+ * flag is set so the server applies them, and ShotLookOffset is zeroed so the
+ * shot is not interpolated back toward the real view. Returns 1 when a shot
+ * was redirected. */
+int rr_silent_patch_snapshot(void* data);
 
 /* A held lock restricts selection to the original player and joint, even
  * outside the acquisition ring. */

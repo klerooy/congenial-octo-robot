@@ -37,8 +37,8 @@
 #define RR_OFF_PUBLIC_ARMOR         0x38u   /* BattleCharacterPublicData.HasArmor */
 #define RR_OFF_CHAR_WEAPON          0x150u  /* BattleCharacterModel.Weapon */
 #define RR_OFF_CHAR_CROUCH          0x160u  /* BattleCharacterModel.CrouchModel */
-#define RR_OFF_CHAR_STANCE          0x1F0u  /* BattleCharacterModel.BattleStanceModel */
-#define RR_OFF_CHAR_PBM             0x258u  /* BattleCharacterModel.PlayerBattleModel */
+#define RR_OFF_CHAR_STANCE          0x1F8u  /* BattleCharacterModel.BattleStanceModel */
+#define RR_OFF_CHAR_PBM             0x260u  /* BattleCharacterModel.PlayerBattleModel */
 #define RR_OFF_WEAPON_ITEM          0x10u   /* WeaponModel._itemInHands */
 #define RR_OFF_CROUCH_BOOL          0x10u   /* CrouchModel._isCrouching */
 #define RR_OFF_STANCE_REF           0x18u   /* BattleStanceModel._battleStance */
@@ -55,23 +55,28 @@
 
 /* === NEW: LOOT ESP (VERIFIED FROM 04_EntityManager.cs) === */
 /* WorldEntitiesModel loot dictionaries - private field offsets */
-#define RR_OFF_WEM_LOOTS            0x38u   /* Dictionary<int, ILootModel> _loots */
-#define RR_OFF_WEM_STATIC_LOOT      0x98u   /* Dictionary<int, StaticLootObjectModel> _staticLootObjects */
-#define RR_OFF_WEM_RANDOM_LOOT      0xA0u   /* Dictionary<int, RandomLootObjectModel> _randomLootObjects */
-#define RR_OFF_WEM_CASH_LOOT        0x268u  /* Dictionary<int, CashLootNodeModel> _cashLootNodes */
-#define RR_OFF_WEM_CONTAINERS       0x20u   /* Dictionary<int, ContainerModel> _containers */
-#define RR_OFF_WEM_VEHICLE_LOOT     0x40u   /* Dictionary<int, IVehicleLootModel> _vehicleLoots */
-#define RR_OFF_WEM_DOORS            0x48u   /* Dictionary<int, DoorModel> _doors */
+#define RR_OFF_WEM_LOOTS            0x38u   /* WorldEntitiesModel._loots */
+#define RR_OFF_WEM_STATIC_LOOT      0x98u   /* WorldEntitiesModel._staticLootObjects */
+#define RR_OFF_WEM_RANDOM_LOOT      0xA0u   /* WorldEntitiesModel._randomLootObjects */
+#define RR_OFF_WEM_CASH_LOOT        0x268u  /* WorldEntitiesModel._cashLootNodes */
+#define RR_OFF_WEM_CONTAINERS       0x20u   /* WorldEntitiesModel._containers */
+#define RR_OFF_WEM_VEHICLE_LOOT     0x40u   /* WorldEntitiesModel._vehicleLoots */
+#define RR_OFF_WEM_DOORS            0x48u   /* WorldEntitiesModel._doors */
 
 /* Loot entity position offsets - from dump analysis */
 /* StaticLootObjectModel and RandomLootObjectModel store position at +0x24 via IPositionModel */
-#define RR_OFF_STATIC_LOOT_POS      0x24u
+#define RR_OFF_STATIC_LOOT_POS      0x30u   /* StaticLootObjectDescription.Position */
 #define RR_OFF_RANDOM_LOOT_POS      0x24u
-#define RR_OFF_CASH_LOOT_POS        0x10u   /* CashLootNodeModel position */
-#define RR_OFF_CONTAINER_POS        0x38u   /* ContainerModel -> IPositionModel */
-#define RR_OFF_DOOR_POS             0x38u   /* DoorModel -> IPositionModel */
-#define RR_OFF_LOOT_POS             0x38u   /* ILootModel generic position */
-#define RR_OFF_VEHICLE_LOOT_POS     0x38u   /* IVehicleLootModel position */
+/* CashLootNodeModel has _cashAmountData (IPrimitiveData<int>) at +0x10 and
+ * <Description> at +0x18. The position lives in LocationCashLootNodeDescription
+ * (EntityId +0x20, Position +0x24). +0x10 is a pointer, never a Vector3. */
+#define RR_OFF_CASH_LOOT_DESC       0x18u
+#define RR_OFF_CASH_LOOT_ENTITY_ID  0x20u
+#define RR_OFF_CASH_LOOT_POS        0x24u   /* LocationCashLootNodeDescription.Position */
+/* Container/door/vehicle-loot position offsets live in robrun_sdk_offsets.h
+ * (verified against the field-offset table); the duplicate defines that used
+ * to sit here disagreed with it and were dropped. */
+#define RR_OFF_LOOT_POS             0x38u   /* LocationLootNodeDescription.Position */
 
 /* === NEW: CATEGORIES / ROLE FLAGS === */
 /* PlayerRoleDescription is read as string name via RR_OFF_DESC_NAME (0x10) */
@@ -79,35 +84,63 @@
 /* Existing RR_OFF_COMMON_ROLE (0x20) -> ReferenceData<PlayerRoleDescription> -> +0x18 value */
 
 /* === SKELETON OFFSETS (VERIFIED FROM 03_Skeleton.cs) === */
-#define RR_OFF_CHAR_SKELETON        0x138u  /* SkeletonModel */
-#define RR_OFF_CHAR_INVEH           0x1C8u  /* InVehicleModel */
-#define RR_OFF_CHAR_KNOCKOUT        0x298u  /* KnockoutModel */
-#define RR_OFF_INVEH_ID             0x10u   /* _entityId */
-#define RR_OFF_INVEH_TYPE           0x20u   /* _vehicleType */
+#define RR_OFF_CHAR_SKELETON        0x138u  /* BattleCharacterModel.SkeletonModel */
+#define RR_OFF_CHAR_INVEH           0x1D0u  /* BattleCharacterModel.InVehicleModel */
+#define RR_OFF_CHAR_KNOCKOUT        0x2A0u  /* BattleCharacterModel.KnockoutModel */
+#define RR_OFF_INVEH_ID             0x10u   /* InVehicleModel._entityId */
+#define RR_OFF_INVEH_TYPE           0x20u   /* InVehicleModel._vehicleType */
 
 /* Knockout state, verified against metadata v39. The replicated common data
  * carries both the end timestamp and the phase reference; the phase is a
  * pointer to one of two static enum items. DelayAfterRevive is a short
- * post-revive phase, so only the KnockedOut item counts as down. */
+ * post-revive phase, so only the KnockedOut item counts as down.
+ *
+ * KnockoutPhaseDescription extends Framework.Replication.EnumItem.EnumItem,
+ * which extends Framework.Core.Identified.Identified. The instance layout is
+ *   +0x10  Identified.<Id> string (description name)
+ *   +0x18  EnumItem.<Index> int
+ * The phase class has three static reference fields, laid out in metadata
+ * order:
+ *   +0x00  <Enum>k__BackingField        (Framework.Replication.Enum.Enum<T>)
+ *   +0x08  <KnockedOut>k__BackingField  (KnockoutPhaseDescription)
+ *   +0x10  <DelayAfterRevive>k__BackingField
+ * The old code compared the Id string to the literal "KnockedOut"; the data
+ * name can differ, so the classifier matches down substrings and falls back
+ * to the KnockedOut item's Index. */
 #define RR_OFF_COMMON_KNOCKOUT_END_TS 0x158u /* BattleCharacterCommonData.KnockoutEndTs */
 #define RR_OFF_COMMON_KNOCKOUT_PHASE  0x160u /* BattleCharacterCommonData.KnockoutPhase */
+#define RR_OFF_COMMON_REVIVE_END_TS   0x170u /* BattleCharacterCommonData.ReviveEndTs */
+#define RR_OFF_COMMON_KNOCKDOWN_END_TS 0x188u /* BattleCharacterCommonData.KnockdownEndTs */
+#define RR_OFF_COMMON_ANIMATOR_STATE  0x1D8u /* BattleCharacterCommonData.AnimatorState */
+#define RR_OFF_COMMON_ISDEAD          0xE0u  /* BattleCharacterCommonData.IsDead */
+#define RR_OFF_COMMON_CROUCH          0xA8u  /* BattleCharacterCommonData.IsCrouching */
 #define RR_OFF_KNOCKOUT_END_TS        0x10u  /* KnockoutModel._endTs */
 #define RR_OFF_KNOCKOUT_PHASE         0x18u  /* KnockoutModel._knockoutPhase */
 #define RR_OFF_KNOCKED_OUT_STATIC     0x08u  /* KnockoutPhaseDescription.<KnockedOut> */
+#define RR_OFF_ENUM_INDEX             0x18u  /* Framework.Replication.EnumItem.EnumItem.<Index> */
 #define RR_OFF_IDENTIFIED_ID          0x10u  /* Framework.Core.Identified.Identified.<Id> */
 
-/* === STATIC FIELD GLOBALS (UNCHANGED) === */
-#define RR_SF_WORLDMODEL            0x81D36C8u
-#define RR_SF_BATTLECAMERAMODEL     0x81CB420u
-#define RR_SF_WORLDENTITIESMODEL    0x81D0710u
-#define RR_SF_BATTLECHARACTERMODEL  0x8196748u
+/* === STATIC FIELD GLOBALS ===
+ *
+ * These are .data slots that the runtime fills with a model pointer, so their
+ * addresses cannot be recovered from the file: the slot is zero (or holds an
+ * unrelated table entry) until the game initialises it. They are diagnostics
+ * only - nothing on the ESP/aim/loot path reads them - and the 2026-12-01
+ * build invalidated the old values. Run the probe with the game attached and
+ * copy the `STATIC <name> rva=0x...` lines that game_dump_static() prints.
+ * A zero entry is skipped by the probe.
+ */
+#define RR_SF_WORLDMODEL            0u
+#define RR_SF_BATTLECAMERAMODEL     0u
+#define RR_SF_WORLDENTITIESMODEL    0u
+#define RR_SF_BATTLECHARACTERMODEL  0u
 
 /* === LOCAL SPREAD (01_Player_Entity.cs / 04_EntityManager.cs) === */
 #define RR_OFF_PRIV_WEAPON_SPREAD   0x228u /* BattleCharacterPrivateModel.WeaponSpread */
 #define RR_OFF_BATTLE_PLAYER        0xD0u /* BattleEntitiesModel.Player */
 #define RR_OFF_PLAYER_CLIENT        0x18u /* PlayerEntityModel.ClientModel */
 #define RR_OFF_PLAYER_SERVER        0x20u /* PlayerEntityModel.ServerModel */
-#define RR_OFF_CLIENT_FAKE_SPREAD    0x2C0u /* PlayerClientModel.FakeSpreadModel */
+#define RR_OFF_CLIENT_FAKE_SPREAD    0x2B0u /* PlayerClientModel.FakeSpreadModel */
 #define RR_OFF_FAKE_SPREAD_VALUES    0x10u /* PlayerFakeSpreadModel.Spread, Air, Move */
 
 #define RR_OFF_WEM_NPC_DESCRIPTIONS 0x3C0u /* WorldEntitiesModel._npcDescriptions, 04_EntityManager.cs */
@@ -117,7 +150,7 @@
 #define RR_OFF_ITEM_BASE_PRICE_FUNC      0x78u
 #define RR_OFF_ITEM_SELL_PRICE_FUNC      0x88u
 #define RR_OFF_ITEM_CAN_SELL             0x95u
-#define RR_PRICING_IMAGE_SIZE             0x904F000u
+#define RR_PRICING_IMAGE_SIZE             0x9085000u /* SizeOfImage of the 2026-12-01 build; span cap for delegate pointers */
 
 /* Party fields verified from the installed binary; see offsets/party_fields.json. */
 #define RR_OFF_BATTLE_PARTY_ACCESS       0x448u
@@ -133,8 +166,8 @@
 /* Character ownership, verified metadata v39; offsets/vehicle_owner_fields.json. */
 #define RR_OFF_CAR_CHARACTER_OWNER       0x30u
 #define RR_OFF_HELI_CHARACTER_OWNER      0xD8u
-#define RR_OFF_VEHICLE_OWNER_PUBLIC      0x10u /* IPrimitiveData<long>, direct data */
-#define RR_OFF_VEHICLE_OWNER_EMPTY       0x18u /* empty public ID sentinel */
+#define RR_OFF_VEHICLE_OWNER_PUBLIC      0x10u /* VehicleOwnerModel._ownerPublicId (IPrimitiveData<long>) */
+#define RR_OFF_VEHICLE_OWNER_EMPTY       0x18u /* VehicleOwnerModel._emptyPublicId */
 
 /* Inventory chain verified from metadata v39; docs/il2cpp_signatures.md.
  * Class layouts resolve statically. Generic wrappers (IPrimitiveData<T>) report

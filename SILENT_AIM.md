@@ -162,3 +162,100 @@ against mocks and already cover the picker, the snap loop and the trigger. Add:
 - Whether `VirtualProtect` on the `GameAssembly` code section succeeds under the
   anti-cheat's page protection (try it; if it fails, the field-write route in
   section 3.3 is the fallback).
+
+---
+
+## 10. What is implemented (2026-12-02)
+
+The redirect target turned out to be a call site, not a method entry:
+
+| item | value |
+|---|---|
+| shot builder | `PlayerShotsUpdater.Update`, `GameAssembly+0xC5A3B0` |
+| `ShotArgsModel` | `[rbx+0x20]` inside that method |
+| `get_Position` | `+0x490F6C0`, called at `+0xC5A56D` (sret: `rcx` out, `rdx` this) |
+| `get_Direction` | `+0x490F5F0`, called at `+0xC5A58F` (sret: `rcx` out, `rdx` this) |
+| call bytes in the installed client | `E8 5C 50 CB 03 4C 8B 43` (target resolves to `0x490F5F0`) |
+| image check | `SizeOfImage 0x09085000`, PE stamp `0x6B0EC449` (same constants as the camera hook) |
+
+The hook rewrites only the 32-bit displacement at `0xC5A58F+1` with an aligned
+`InterlockedCompareExchange` (site+1 is 4-byte aligned), pointing the call at a
+`jmp [rip+0]` relay in `VirtualAlloc` memory. The opcode and the next instruction
+are untouched and a shot already in flight executes either the original getter or
+the relay, never a torn instruction. The relay calls the original getter, calls
+`get_Position` for the shot origin, asks `rr_silent_direction` for the replacement,
+writes it into the caller's 12-byte buffer and returns that buffer in `rax`, which
+is what the caller reads at `0xC5A5A3`.
+
+There is deliberately no unpatch: the mapped image never unloads, and restoring
+the call while another thread is inside it would be a race. Arming is a flag
+(`silent_aim`); with it off the relay still runs, sees the switch off, and returns
+the original direction untouched. A second arm cannot stack a second patch
+because the installer is idempotent and the image/call bytes are validated first.
+
+Frame side (`rr_aim.c`): `aim_silent_update` runs on every frame where the switch
+is on, independently of visible aim. It locks one player with `rr_aim_pick`
+(head acquisition, the Aimbot tab's `aim_fov` ring and `aim_dist` range), resolves
+`RR_AIM_HEAD` and `RR_AIM_CHEST` with the same LOS rule, and publishes the pair
+plus the camera origin under a seqlock. `rr_silent_patch_snapshot` draws the
+head/body choice once per shot from `silent_head` percent, falls back to the other
+point when one is blocked, refuses targets older than 300 ms, and leaves the
+caller's record untouched on any failure. `rr_silent_direction` keeps the local
+predicted shot consistent with the same pair.
+
+### The authoritative record (v32, settings v33)
+
+Local prediction was only half the path: the server resolves damage from the
+input snapshot, not from the predicted shot. `BattleInputModel.TryGetInputData`
+(`+0x4582100`, `bool (long ts, out BattleInputData)`) is called by
+`BattleInputUpdater.Update` at `+0xE811A8` and
+`ForceSendInputUpdater.Update` at `+0xE857CE`; both pass the model in `rcx`, the
+tick in `rdx`, and an `rsp+0x20` output record in `r8`. A relay replaces each
+call, calls the original, and on a record with `IsShotInput` set writes
+`Lx`/`Ly` = target yaw/pitch, sets `IsLookDirectionInput`, and zeroes
+`ShotLookOffset`. Every other input tick is left byte-identical.
+
+Both call sites are unaligned for a 4-byte displacement exchange
+(`site+1 = 1` and `3` mod 4), so `silent_patch_call_suspended` collects the
+process thread ids, suspends every thread except the installer, copies the five
+call bytes, flushes the instruction cache, and resumes. Thread ids are collected
+before the first suspension because the snapshot API may allocate and a
+suspended thread can hold the process heap lock. Installation is idempotent:
+each site is checked for the relay target before patching, so a partial failure
+can be retried without stacking a second patch.
+
+Settings: `silent_aim` (0/1), `silent_head` (0-100, default 90), and
+`silent_fire_ms` (0-1000 ms, default 120) in `menu_bridge.h` with `BR_VERSION
+33`, `INT_CFG`, and INI keys `silent`, `silent_head`, `silent_fire_ms`, plus a
+`Silent Aim` panel on the AIM page. The redirect shares the Aimbot tab's
+`aim_key`, `aim_fov`, and `aim_dist`; changing them retunes both paths at once.
+`aim_key` is clamped to a real key, so the redirect is active only while that
+key is held, and the same hold drives a synthetic left click every
+`silent_fire_ms` (0 disables auto fire). A shot fired without the key keeps the
+real view. The frame gate in `rr_int.cpp` runs for `aim || trigger || silent`,
+and the log carries a throttled `silent: armed id=... fov=... key=... held=...
+in_fov=... pred=... snap=... auto=...` line plus hook state changes.
+
+Offline coverage added to `tests/aim_checks.c`: independent arming with the
+shared aim key, 90/10 per-shot distribution over 1000 draws, chest-only at 0%,
+blocked-head fallback with the fallback counter, stale-target refusal, disarm,
+zero-length refusal, shot-record rewrite with movement and key-release refusal,
+and the hold-key fire loop honoring its interval. `run_checks.bat` is green,
+`build_int.bat` produces `rr_int.dll`, and `rr_game.c` / `rr_aim.c` also compile
+with the external `/O2` flag set (the full overlay build only stops on the
+missing WebView2 SDK in this environment, before any source is compiled).
+
+### Still needs one live raid
+
+1. Menu -> AIM -> Silent Aim: on, Headshot chance 90, auto fire 120 ms; set the
+   Aimbot tab's hold key, FOV, and range (visible aim and trigger can stay off).
+2. Join a raid and hold that key while firing at a wall with a player off-screen
+   to the side. The view must not move; the impact/tracer must point at that
+   player.
+3. Read the log: `silent: hook=2 (shot redirect applied)` and an `armed` line
+   with `snap` increasing (`pred` alone only proves local prediction). `snap`
+   with a stable `hs`/`bs` split is the server-record path executing; `auto`
+   proves the hold-key click loop.
+4. Hit registration is the authority test. If `snap` rises while damage still
+   follows the real view, the server is ignoring `Lx`/`Ly` for that shot class
+   and the remaining route is the field/aim-point path, not a bigger patch.

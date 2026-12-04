@@ -61,11 +61,28 @@ static int wants_auto(int argc, wchar_t** argv, int* no_pause) {
         }
         if (!_wcsicmp(argv[i], L"-Auto") || !_wcsicmp(argv[i], L"-MapOnly") ||
             !_wcsicmp(argv[i], L"-NoGame") || !_wcsicmp(argv[i], L"-Install") ||
-            !_wcsicmp(argv[i], L"-Uninstall") || !_wcsicmp(argv[i], L"-Check")) {
+            !_wcsicmp(argv[i], L"-Uninstall") || !_wcsicmp(argv[i], L"-Check") ||
+            !_wcsicmp(argv[i], L"-Driverless") || !_wcsicmp(argv[i], L"-Drivers")) {
             mode = 1;
         }
     }
     return mode ? 0 : 1;
+}
+
+/* The driverless path loads no image and starts no service, so it must not
+ * raise a UAC prompt: elevation is only for the kernel stages. It is also the
+ * default now: only -Drivers or an action that needs the kernel chain asks for
+ * the prompt. This mirrors the mode rule at the top of RRTool.ps1. */
+static int wants_driverless(int argc, wchar_t** argv) {
+    int i;
+    for (i = 1; i < argc; ++i)
+        if (!_wcsicmp(argv[i], L"-Driverless")) return 1;
+    for (i = 1; i < argc; ++i)
+        if (!_wcsicmp(argv[i], L"-Drivers") || !_wcsicmp(argv[i], L"-MapOnly") ||
+            !_wcsicmp(argv[i], L"-NoGame") || !_wcsicmp(argv[i], L"-Install") ||
+            !_wcsicmp(argv[i], L"-Uninstall") || !_wcsicmp(argv[i], L"-DisableBlocklist"))
+            return 0;
+    return 1;
 }
 
 static void pause_if_console(void) {
@@ -116,7 +133,7 @@ int wmain(int argc, wchar_t** argv) {
 
     auto_mode = wants_auto(argc, argv, &no_pause);
 
-    if (!is_elevated()) {
+    if (!is_elevated() && !wants_driverless(argc, argv)) {
         if (!GetModuleFileNameW(NULL, self, MAX_PATH)) return 1;
         wprintf(L"RRTool: asking for administrator once (the kernel services need it)\n");
         fflush(stdout);

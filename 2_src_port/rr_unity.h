@@ -23,6 +23,7 @@ extern "C" {
 #define U_OBJ_HEADER        0x10u
 #define U_CLASS_NAME        0x10u
 #define U_CLASS_NS          0x18u
+#define U_CLASS_PARENT      0x58u
 #define U_CLASS_STATIC      0xB8u
 #define U_CLASS_GENCONT     0xE8u
 #define U_CLASS_INST_SIZE   0xF0u

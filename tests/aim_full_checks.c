@@ -57,9 +57,6 @@ static BOOL WINAPI fake_cursor_info(PCURSORINFO ci) {
 #include "rr_aim.c"
 
 int rr_raw_mouse_delta(int* dx, int* dy) { if (dx) *dx = 0; if (dy) *dy = 0; return 0; }
-/* Nospread issues a write through the driver; this suite drives no spread
- * carrier, so the transport is a no-op that counts calls. */
-int rr_write(uint64_t at, const void* in, size_t n) { (void)at; (void)in; (void)n; return 1; }
 BR_Config* br_get(void) { return &config; }
 int rr_los_available(void) { return 1; }
 int rr_los_check(RR_V3 from, RR_V3 to) { (void)from; (void)to; return los_result; }
@@ -443,13 +440,18 @@ static void check_point_selection(void) {
     assert(rr_aim_point(&targets[0], RR_AIM_HEAD, &camera, 1920, 1080, &p));
     assert(fabsf(p.y - 1.65f) < 1e-4f);
 
-    /* No skeleton on foot: there is no trustworthy joint, so the picker
-     * refuses instead of inventing a height. A seated occupant is the one
-     * exception: the snapshot head estimate is used. */
+    /* No skeleton: the snapshot head estimate carries the body, on foot as
+     * well as seated. When that estimate is missing or inconsistent with the
+     * replicated position, the pose estimate from the origin is used. */
     fixture();
     targets[0].nbones = 0;
     targets[0].crouch = 0;
-    assert(!rr_aim_point(&targets[0], RR_AIM_HEAD, &camera, 1920, 1080, &p));
+    targets[0].head = (RR_V3){0.0f, 1.75f, 10.0f};
+    assert(rr_aim_point(&targets[0], RR_AIM_HEAD, &camera, 1920, 1080, &p));
+    assert(fabsf(p.y - 1.75f) < 1e-4f);
+    targets[0].head = (RR_V3){0.0f, 0.0f, 0.0f};   /* missing estimate */
+    assert(rr_aim_point(&targets[0], RR_AIM_HEAD, &camera, 1920, 1080, &p));
+    assert(fabsf(p.y - 1.65f) < 1e-4f);
     targets[0].inveh = 1;
     targets[0].head = (RR_V3){0.0f, 1.45f, 10.0f};
     assert(rr_aim_point(&targets[0], RR_AIM_HEAD, &camera, 1920, 1080, &p));
@@ -576,13 +578,29 @@ static void check_pick(void) {
     /* Nearest to the crosshair wins. */
     pick = rr_aim_pick(targets, 2, &camera, 1920, 1080, &config, 0, 0, -1, NULL);
     assert(pick.player == &targets[0]);
-    /* Closest body first ignores screen distance. */
-    config.aa_closest_first = 1;
+    /* Nearest target ignores screen distance. */
+    config.aim_nearest_target = 1;
     targets[1].dist = 5.0f;
     pick = rr_aim_pick(targets, 2, &camera, 1920, 1080, &config, 0, 0, -1, NULL);
     assert(pick.player == &targets[1]);
-    config.aa_closest_first = 0;
+    config.aim_nearest_target = 0;
     targets[1].dist = 10.0f;
+
+    /* Nearest body part overrides the stored group: the joint closest to the
+     * crosshair wins even when the group selection points elsewhere. */
+    fixture();
+    set_bone(0, 0, 0.10f, 0.0f, 10.0f);
+    set_bone(0, 1, 0.90f, 0.0f, 10.0f);
+    config.aa_bone = 1;
+    pick = rr_aim_pick(targets, 1, &camera, 1920, 1080, &config, 0, 0, -1, NULL);
+    assert(pick.player == &targets[0] && pick.bone == 1);
+    assert(fabsf(pick.point.x - 0.90f) < 0.0001f);
+    config.aim_nearest_body = 1;
+    pick = rr_aim_pick(targets, 1, &camera, 1920, 1080, &config, 0, 0, -1, NULL);
+    assert(pick.player == &targets[0]);
+    assert(fabsf(pick.point.x - 0.10f) < 0.0001f);
+    config.aim_nearest_body = 0;
+    fixture();
 
     /* The identity gates: each one alone removes the body from the ring. */
     const struct { int field; int value; } kills[] = {
@@ -672,6 +690,24 @@ static void check_pick(void) {
     assert(!rr_aim_pick(targets, 1, &camera, 1920, 1080, &config, 0, 0, -1,
                         clear_path_cb).player);
 
+    /* A renderer group must not hide a body that fell back to the seven-joint
+     * rig: FACE steers the head joint instead of refusing the target. */
+    fixture();
+    config.aa_bone = RR_AIM_FACE;
+    targets[0].full_rig = 0;
+    targets[0].nbones = 7;
+    for (int b = 0; b < 7; ++b) set_bone(0, b, 0.3f, 0.5f, 10.0f);
+    targets[0].bone_group[RR_AIM_HEAD] = 5;
+    set_bone(0, 5, 0.0f, 0.5f, 10.0f);
+    {
+        RR_AIM_PICK fp = rr_aim_pick(targets, 1, &camera, 1920, 1080, &config,
+                                     0, 0, -1, NULL);
+        assert(fp.player == &targets[0]);
+        assert(fp.bone == 5);
+        assert(fp.point.x == 0.0f && fp.point.y == 0.5f && fp.point.z == 10.0f);
+    }
+    config.aa_bone = RR_AIM_HEAD;
+
     /* Degenerate arguments answer an empty pick, never a half-filled one. */
     fixture();
     assert(!rr_aim_pick(NULL, 1, &camera, 1920, 1080, &config, 0, 0, -1, NULL).player);
@@ -685,12 +721,13 @@ static void check_pick(void) {
         assert(!rr_aim_pick(targets, 1, &bad, 1920, 1080, &config, 0, 0, -1, NULL).player);
     }
     puts("PICK CHECKS OK: nearest/closest-first, every identity gate, health, masks, distance, "
-         "NaN, ring, lock widening, LOS fallback, degenerate arguments");
+         "NaN, ring, lock widening, LOS fallback, coarse-group fallback, degenerate arguments");
 }
 
 static void check_filters(void) {
-    /* Ignore prone must treat a knocked-out body as prone even when the rig and
-     * the replicated prone flag still read upright. */
+    /* Ignore prone follows the replicated knockout state, not the rig pose. A
+     * knocked-out body is filtered even when the rig reads upright; a flat
+     * ragdoll without the knockout state (car hit) stays targetable. */
     fixture();
     config.aim_ignore_prone = 1;
     set_bone(0, 0, 0.0f, 0.0f, 10.0f);
@@ -698,9 +735,22 @@ static void check_filters(void) {
     assert(!rr_aim_pick(targets, 1, &camera, 1920, 1080, &config, 0, 0, -1, NULL).player);
     assert(!rr_trigger_pick(targets, 1, &camera, &config, clear_all).player);
     targets[0].knocked = 0; targets[0].prone = 1;
-    assert(!rr_aim_pick(targets, 1, &camera, 1920, 1080, &config, 0, 0, -1, NULL).player);
-    assert(!rr_trigger_pick(targets, 1, &camera, &config, clear_all).player);
+    assert(rr_aim_pick(targets, 1, &camera, 1920, 1080, &config, 0, 0, -1, NULL).player == &targets[0]);
+    assert(rr_trigger_pick(targets, 1, &camera, &config, clear_all).player == &targets[0]);
     targets[0].prone = 0;
+    assert(rr_aim_pick(targets, 1, &camera, 1920, 1080, &config, 0, 0, -1, NULL).player == &targets[0]);
+    assert(rr_trigger_pick(targets, 1, &camera, &config, clear_all).player == &targets[0]);
+
+    /* Only a resolved head-to-feet span can prove a body is flat. An
+     * unresolved or estimated span stays unknown and must not filter the
+     * target when Ignore prone is on. */
+    assert(rr_prone_from_span(1.75f, 0.0f) == 0);
+    assert(rr_prone_from_span(1.15f, 0.0f) == 0);
+    assert(rr_prone_from_span(0.35f, 0.05f) == 1);
+    assert(rr_prone_from_span(NAN, 0.0f) == -1);
+    assert(rr_prone_from_span(0.0f, 0.0f) == -1);
+    assert(rr_prone_from_span(4.0f, 0.0f) == -1);
+    targets[0].prone = -1;
     assert(rr_aim_pick(targets, 1, &camera, 1920, 1080, &config, 0, 0, -1, NULL).player == &targets[0]);
     assert(rr_trigger_pick(targets, 1, &camera, &config, clear_all).player == &targets[0]);
 
@@ -729,9 +779,9 @@ static void check_filters(void) {
                         blocked_path).player);
     assert(!rr_trigger_pick(targets, 1, &camera, &config, blocked_path).player);
 
-    /* A seated body can arrive without a resolved rig. The snapshot head
-     * estimate is the fallback for both pickers; on foot the same body is
-     * still rejected because the estimate is not trustworthy there. */
+    /* A body can arrive without a resolved rig. The snapshot head estimate is
+     * the steering fallback on foot and in a vehicle; firing stays stricter and
+     * rejects a no-rig body on foot. */
     fixture();
     targets[0].inveh = 1;
     targets[0].nbones = 0;
@@ -748,8 +798,10 @@ static void check_filters(void) {
     targets[0].inveh = 0;
     assert(!rr_aim_pick(targets, 1, &camera, 1920, 1080, &config, 0, 0, -1,
                         blocked_path).player);
+    assert(rr_aim_pick(targets, 1, &camera, 1920, 1080, &config, 0, 0, -1,
+                       NULL).player == &targets[0]);
     assert(!rr_trigger_pick(targets, 1, &camera, &config, blocked_path).player);
-    puts("FILTER CHECKS OK: knocked/prone, civilian, seated static LOS, seated no-rig fallback");
+    puts("FILTER CHECKS OK: knocked/prone, civilian, seated static LOS, no-rig steering fallback");
 }
 
 static void check_step_math(void) {
@@ -956,14 +1008,15 @@ static void check_trigger_edges(void) {
     /* A measured wall rejects an otherwise aligned target. */
     assert(!rr_trigger_pick(targets, 1, &camera, &config, clear_none).player);
 
-    /* The trigger filters are shared with aim: knocked/prone, civilian and
-     * dead bodies are skipped. */
+    /* The trigger filters are shared with aim: knocked, civilian and dead
+     * bodies are skipped. The rig pose alone (car-hit ragdoll) is not a down
+     * state and stays targetable. */
     config.aim_ignore_prone = 1;
     targets[0].knocked = 1;
     assert(!rr_trigger_pick(targets, 1, &camera, &config, clear_all).player);
     targets[0].knocked = 0;
     targets[0].prone = 1;
-    assert(!rr_trigger_pick(targets, 1, &camera, &config, clear_all).player);
+    assert(rr_trigger_pick(targets, 1, &camera, &config, clear_all).player == &targets[0]);
     targets[0].prone = 0;
     config.aim_ignore_prone = 0;
     config.aim_ignore_civilian = 1;

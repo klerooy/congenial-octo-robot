@@ -10,12 +10,12 @@ marked *unverified*.
 | item | value |
 |---|---|
 | install | `C:\Program Files (x86)\Steam\steamapps\common\Rob Run` |
-| metadata | v39 (magic `0xFAB11BAF`), 34,498,620 bytes |
-| types | 38,195 |
-| fields | 162,880 |
-| methods | 265,397 |
-| GameAssembly image size | `0x9050000` |
-| code section | `.text` 8,028,672 + `il2cpp` 100,592,640 bytes |
+| metadata | v39 (magic `0xFAB11BAF`), 34,563,712 bytes |
+| types | 38,255 |
+| fields | 163,279 |
+| methods | 265,827 |
+| GameAssembly image size | `0x9085000` (PE timestamp `0x6B0EC449`) |
+| code section | `.text` 8,038,848 + `il2cpp` 100,744,108 bytes |
 
 Reproduce with:
 
@@ -30,6 +30,31 @@ python tools\harvest_il2cpp.py bulk offsets\map.json <regex> [...]
 Generated maps: `offsets/type_index.txt` (all type names), `offsets/inventory_map.json`
 (406 inventory / replication / systems types), `offsets/messages_map.json`
 (616 message / network / http / replication types).
+
+### After a game update
+
+Nothing in `2_src_port` is allowed to guess: every pinned offset is either read
+back from the new metadata or fails closed. The order that works:
+
+1. `python tools\harvest_il2cpp.py verify` — rebuilds the image →
+   codegen-module map and walks every MethodDef token. A nonzero "bad pointers"
+   count means the module-shape heuristic needs attention before any RVA is
+   trusted.
+2. `python tools\derive_offsets.py <Class> [...]` — authoritative instance
+   layouts from `fieldOffsets` (mirror `--statics` for class-storage offsets).
+3. `python tools\audit_offsets.py` — re-derives every `Class.Field` macro in
+   `robrun_offsets.h`, `robrun_sdk_offsets.h`, `rr_cam_offsets.h` and the other
+   `2_src_port` headers, and also checks the native `CameraState` layout
+   (metadata offsets minus the 0x10 boxed header). It exits non-zero on any
+   mismatch. On the 2026-12-01 build: 190 offsets, 0 mismatched.
+   `python tools\derive_offsets.py --check <Class>.<Field>=0xNN ...` does the
+   same for one entry at a time when adding a new macro.
+4. Update `rr_cam_offsets.h` (`RR_CAM_BUILD_SIZE`, `RR_CAM_BUILD_TIMESTAMP`,
+   the four `RR_RVA_*` values) and `RR_PRICING_IMAGE_SIZE`, then rebuild.
+   `install_camera_push()` compares size and PE timestamp and disables the
+   hook instead of writing into a layout it does not know.
+5. Re-measure the `RR_SF_*` statics on a live session (`--dumpstatic`, i.e.
+   `game_dump_static`); a zero entry is skipped by the probe.
 
 ## Metadata layout this build uses
 
@@ -163,13 +188,37 @@ snapshot.
 
 ## Method addresses
 
-Method *names* and tokens resolve for every type (`dump`), but native addresses
-do not resolve from the file: this build keeps its code-pointer tables keyed by
-codegen module, and the module name strings in `GameAssembly.dll` are not
-referenced from any pointer table, so a static token→RVA walk is not available
-from the file alone.
+Method *names* and tokens resolve for every type (`dump`), and so do native
+addresses. A MethodDef token is an RID local to the owning assembly, and that
+assembly's `Il2CppCodeGenModule` carries the `methodPointers` array covering
+exactly that RID range, so the file is walked in three validated steps:
 
-They do resolve from the live class object. `Il2CppClass` points at an array of
+1. **image table** — header triple at `+0xF8`, 36-byte records. `typeStart` and
+   `typeCount` are packed as two `u16` at `+8`; a plain `u32` read shows the
+   count in its high half and looks like a hash. The consecutive starts must
+   cover the type table exactly, which also identifies the header entry.
+2. **codegen modules** — one record per assembly:
+
+   ```
+   const char*  moduleName          +0x00
+   uint32_t     methodPointerCount  +0x08
+   const Il2CppMethodPointer* methodPointers  +0x10
+   ```
+
+   The records are found by shape: the name must equal an image name, the count
+   must be plausible, and every non-null sample pointer must be executable. The
+   count is then required to equal that image's MethodDef total, so a look-alike
+   table cannot win.
+3. **method** — `row = (token & 0xFFFFFF) - 1`, address =
+   `methodPointers[row]`; `dump` prints it as `GameAssembly+0xRVA`, which is the
+   form `rr_cam_offsets.h` and the other headers store.
+
+`python tools\harvest_il2cpp.py verify` checks the whole map against the
+metadata. On the 2026-12-01 build: 214 images with methods, 0 bad pointers,
+0 without a codegen module (24,889 entries are null stubs, i.e. abstract or
+uninstantiated generic methods).
+
+The same addresses also resolve from the live class object. `Il2CppClass` points at an array of
 `MethodInfo*`, and `MethodInfo` carries the entry point:
 
 ```
@@ -296,7 +345,7 @@ Measured against `ROB RUN` with EasyAntiCheat running, module base
 
 | check | result |
 |---|---|
-| export directory | RVA `0x7F9C3F0`, size `0x346C` — matches the file |
+| export directory | RVA `0x7FCB960`, size `0x346C` — matches the file (`0x7F9C3F0` before the 2026-12-01 update) |
 | export walk | 371 functions / 371 names, 241 `il2cpp_*` |
 | transport API | 10 / 10 resolved; `il2cpp_runtime_invoke` = `0x7FFA5954BA40` |
 | `OpenProcess` | succeeds |
@@ -411,3 +460,92 @@ and the right one is identified by reading `+0x30` and checking for a
 messages remain the open unknown — they own a backing array, so a payload that
 applies needs that array present, not just a plausible pointer.
 
+
+## Loot reveal chain (insta loot)
+
+The loot window animates its cells one at a time. The driver object is
+`RevealContainerModel`; the per-cell animations are
+`InventoryCellsRevealSlotUpdater` instances owned by a private
+`InventoryCellsRevealUpdater` that the dialog never publishes.
+
+Object chain (validated on the current build):
+
+```
+BattleModel                     +0x178  InventoryDialogModel
+InventoryDialogModel            +0x018  CurrentInventoryModel
+CurrentInventoryModel           +0x018  RevealContainerModel
+RevealContainerModel            +0x018  Slot (i32, the cell being revealed)
+                                +0x01C  RevealingCount (i32, live contents)
+InventoryCellsRevealUpdater     +0x020  _updaters (List<IUpdater>)
+                                +0x028  _revealContainerModel
+InventoryCellsRevealSlotUpdater +0x020  _model
+                                +0x058  _slotIndex
+                                +0x070  _content
+                                +0x080  _state
+```
+
+`List<T>` is the standard layout: `_items` at `+0x10` points at the backing
+array object, `_size` at `+0x18`, and the element data starts at
+`_items + 0x20` (`Il2CppArray` header). Reading entries at `_items` directly
+shifts every element by four slots; the 0x20 base is required.
+
+Slot state machine in `OnUpdate` (`0x180A5CE40`):
+
+* The first branch is `_state == 3` (`0x180A5CEDE`): if `_slotIndex == Slot`,
+  `IncrementSlot()`; then `ResetViewContent()`, which sets state 3, destroys
+  `_content` and decrements `RevealingCount`. The call returns after that, so
+  the per-state switch never sees state 3 and cannot throw on it.
+* `CheckOpenState` (`0x180A5C7F0`) repeats the same state-3 completion for the
+  dialog's open-state query.
+* `CheckCurrentItemChanged` (`0x180A5C600`) also sets state 3 and calls
+  `Remove(_slotIndex)` when the item changed or the slot is already open.
+* `0` -> `1` when the cell becomes current: `_scanDuration = 2 * (u32 at
+  _currentItem+0x24 low + high) * _viewDescriptions.TimeToOneCellBorder`
+  (`+0x58` on `InventoryRevealViewDescriptions`).
+* `1` -> `2` when `now > _scanEndTime`: plays the sound, applies the shine and
+  icon settings, sets `_shineEndTime` / `_iconRevealEndTime` from
+  `RevealViewDescription +0x40` / `+0x68`.
+* `2` -> `3` for cells *behind* the pointer (`_slotIndex < Slot`), when
+  `now > max(_shineEndTime, _iconRevealEndTime)`.
+
+So the pointer only moves from the state-3 handler of the cell it names. That
+is the lever: writing `3` into `_state` of the one cell whose `_slotIndex`
+equals `Slot` makes the game run its own completion path (`IncrementSlot` +
+`ResetViewContent`) on the next update, at frame rate instead of animation
+rate. The write requires `_content != 0`, because `ResetViewContent` early
+returns on an empty slot and the pointer would advance without a view. Cells
+are not forced in bulk: `RevealingCount` is a live-content counter and tearing
+every content down at once would zero it while `Slot` is still at the start.
+
+The owner is reached through published objects, not a heap search:
+
+```
+Game._updaters                        List<IUpdater>, contains ScreenManager
+ScreenManager                         +0x050  _currentUpdater (BattleScreenUpdater)
+BattleScreenUpdater                   +0x018  _updater
+  CompositeUpdater                    +0x010  _updaters
+  BattleScreensUpdater                +0x028  _updaters
+ScreensUpdater                        +0x020  _disposeModels (screen map)
+  InventoryDialogUpdater              +0x020  _updaters
+    InventoryCellsRevealUpdater       +0x028  _revealContainerModel
+```
+
+The walk validates every list against its backing array before following it,
+and `ScreensUpdater._disposeModels` is read with the `Dictionary<IScreenModel,
+ValueTuple<IUpdater, IDisposable>>` entry stride (`0x20`, updater at `+0x10`).
+A candidate is cached even when `_revealContainerModel` still names the old
+container: the dialog re-inits the same updater instance, so only the model
+reference changes. The tick re-reads it every frame and matches the cell by
+`_model` and `_slotIndex`.
+
+The candidate set is prewarmed as soon as the inventory dialog is open, while
+the reveal is still idle (`RevealingCount <= 0`), so the updater is already in
+hand when the first container of a raid publishes its model. A model change
+forces one fresh walk; after that it is throttled to one walk per 50 ms while a
+container is open.
+
+A budgeted heap sweep for the `RevealContainerModel` pointer at `+0x28` remains
+as a fallback for a build where the graph changes. It resumes from its cursor,
+so Present never stalls, and the result is cached across container changes.
+`RevealingCount` must be positive, so an open but idle dialog does no work,
+and an empty sweep waits a second before the next attempt.
