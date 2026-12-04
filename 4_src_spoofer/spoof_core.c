@@ -60,6 +60,10 @@ const char* sp_vec_name(unsigned bit) {
     case VEC_WINID:    return "winid";
     case VEC_VOLUME:   return "volume";
     case VEC_TPM:      return "tpm";
+    case VEC_EXTRA:    return "extra";
+    case VEC_TRACES:   return "traces";
+    case VEC_HOSTNAME: return "hostname";
+    case VEC_MACHINE_SID: return "machine-sid";
     default:           return "?";
     }
 }
@@ -789,10 +793,13 @@ int sp_journal_revert(unsigned vector, int force, unsigned* drift) {
         free(cur);
     }
     sp_journal_close(j);
+    if (drift) *drift = driftn;
+    /* -2 tells the caller that at least one write failed.  The journal is
+     * deliberately left in place so the operator can retry. */
+    if (failed) return -2;
     /* Drift without --force keeps the journal so a deliberate restore can
      * still happen; after a forced settlement there is nothing left to keep. */
-    if (restored && !failed && (!driftn || force)) sp_journal_remove(vector);
-    if (drift) *drift = driftn;
+    if (restored && (!driftn || force)) sp_journal_remove(vector);
     return (int)restored;
 }
 

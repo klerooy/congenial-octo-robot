@@ -2,10 +2,10 @@
  *
  * The kernel keeps a parsed copy of SMBIOS in this volatile key, and several
  * consumers (WMI providers, setup tools, anti-cheat services) read it directly
- * instead of the raw table.  This vector copies the strings the firmware now
- * exposes into the mirror, so the two views cannot disagree.  When the physical
- * firmware vector did not run, the values are already identical and nothing is
- * written.
+ * instead of the raw table.  Driverless build: this vector copies the strings
+ * from the patched mssmbios cache into the mirror, so the two registry views
+ * cannot disagree.  Values that already match are left alone and no journal
+ * entry is created.
  */
 #define _CRT_SECURE_NO_WARNINGS
 #include "spoof.h"
@@ -42,8 +42,19 @@ int sp_biosreg_apply(SP_CTX* c, int restore) {
     if (restore) {
         unsigned drift = 0;
         int n = sp_journal_revert(JV_BIOSREG, c->force, &drift);
-        if (n < 0) { sp_log(SP_LOG_WARN, "bios-registry: no journal"); return 0; }
-        if (!drift) sp_journal_remove(JV_BIOSREG);
+        if (n == -1) { sp_log(SP_LOG_WARN, "bios-registry: no journal"); return 0; }
+        if (n == -2) {
+            sp_log(SP_LOG_ERR,
+                   "bios-registry: one or more restore writes failed; journal kept");
+            return 0;
+        }
+        if (drift && !c->force) {
+            sp_log(SP_LOG_WARN,
+                   "bios-registry: %u value(s) drifted; journal kept (use --force)",
+                   drift);
+            return 0;
+        }
+        sp_journal_remove(JV_BIOSREG);
         sp_log(SP_LOG_OK, "bios-registry: restored, drift=%u", drift);
         return 1;
     }
@@ -65,6 +76,20 @@ int sp_biosreg_apply(SP_CTX* c, int restore) {
     map[9].value  = "BaseBoardProduct";     map[9].src  = id.board_product;
     map[10].value = "BaseBoardVersion";     map[10].src = id.board_version;
 
+    /* A dry run must not need write access to ProgramData. */
+    if (c->dry_run) {
+        for (i = 0; i < sizeof map / sizeof map[0]; ++i) {
+            char live[256] = "";
+            if (!map[i].src[0]) continue;
+            if (!sp_reg_get_str(BIOS_KEY, map[i].value, live, sizeof live))
+                continue;
+            if (strcmp(live, map[i].src) == 0) continue;
+            sp_log(SP_LOG_INFO, "bios-registry: %s \"%s\" -> \"%s\"",
+                   map[i].value, live, map[i].src);
+        }
+        return 1;
+    }
+
     j = sp_journal_begin(JV_BIOSREG);
     if (!j) return 0;
 
@@ -73,12 +98,6 @@ int sp_biosreg_apply(SP_CTX* c, int restore) {
         if (!map[i].src[0]) continue;
         if (!sp_reg_get_str(BIOS_KEY, map[i].value, live, sizeof live)) continue;
         if (strcmp(live, map[i].src) == 0) { ++same; continue; }
-        if (c->dry_run) {
-            sp_log(SP_LOG_INFO, "bios-registry: %s \"%s\" -> \"%s\"",
-                   map[i].value, live, map[i].src);
-            ++done;
-            continue;
-        }
         if (journal_set(j, map[i].value, map[i].src)) {
             sp_log(SP_LOG_OK, "bios-registry: %s -> \"%s\"", map[i].value,
                    map[i].src);
@@ -86,7 +105,6 @@ int sp_biosreg_apply(SP_CTX* c, int restore) {
         }
     }
 
-    if (c->dry_run) { sp_journal_abort(j); return 1; }
     if (!done) {
         sp_journal_abort(j);
         sp_log(SP_LOG_OK, "bios-registry: already in sync (%u value(s))", same);

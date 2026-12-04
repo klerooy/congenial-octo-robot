@@ -1,5 +1,5 @@
 #include <windows.h>
 
+/* Driverless build: the manifest is the only resource.  The old RCDATA
+ * entries for the kernel driver and kdmapper are intentionally gone. */
 1 24 "spoof.manifest"
-1 RCDATA "res\\spoof_drv.sys"
-2 RCDATA "res\\kd2.exe"

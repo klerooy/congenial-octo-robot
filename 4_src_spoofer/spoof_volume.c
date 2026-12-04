@@ -96,7 +96,7 @@ static int set_raw_serial(char drive, const unsigned char in[8]) {
     return ok;
 }
 
-static int collect(VOL_REC* rec, unsigned cap, int verbose) {
+static int collect(VOL_REC* rec, unsigned cap, int verbose, int dry) {
     DWORD mask = GetLogicalDrives();
     unsigned n = 0;
     char d;
@@ -112,7 +112,9 @@ static int collect(VOL_REC* rec, unsigned cap, int verbose) {
         memset(&rec[n], 0, sizeof rec[n]);
         rec[n].drive = d;
         rec[n].old_dword = serial;
-        if (!raw_serial(d, rec[n].old8)) {
+        /* A dry run plans from the Win32 serial and must work unelevated; the
+         * raw boot-sector read is only needed for a real write. */
+        if (!dry && !raw_serial(d, rec[n].old8)) {
             if (verbose) sp_log(SP_LOG_WARN, "volume %c: raw sector unreadable", d);
             continue;
         }
@@ -129,7 +131,7 @@ int sp_volume_apply(SP_CTX* c, int restore) {
 
     if (restore) {
         sp_journal* j = sp_journal_open(JV_VOLUME);
-        unsigned kind, n = 0;
+        unsigned kind, n = 0, failed = 0, seen = 0;
         char* name;
         DWORD type, oldlen, newlen;
         unsigned char *oldv, *newv;
@@ -139,11 +141,24 @@ int sp_volume_apply(SP_CTX* c, int restore) {
                               &absent, &newv, &newlen)) {
             VOL_REC rec;
             if (kind != SP_JK_BLOB || oldlen != sizeof rec) continue;
+            ++seen;
             memcpy(&rec, oldv, sizeof rec);
             if (set_raw_serial(rec.drive, rec.old8)) ++n;
-            else sp_log(SP_LOG_WARN, "volume %c: restore write failed", rec.drive);
+            else {
+                sp_log(SP_LOG_WARN, "volume %c: restore write failed", rec.drive);
+                ++failed;
+            }
         }
         sp_journal_close(j);
+        if (!seen) {
+            sp_log(SP_LOG_WARN, "volume: journal has no volume record");
+            return 0;
+        }
+        if (failed) {
+            sp_log(SP_LOG_ERR,
+                   "volume: %u restore write(s) failed; journal kept", failed);
+            return 0;
+        }
         sp_journal_remove(JV_VOLUME);
         sp_log(SP_LOG_OK, "volume: restored %u volume serial(s)", n);
         return n > 0;
@@ -155,16 +170,16 @@ int sp_volume_apply(SP_CTX* c, int restore) {
         char root[4] = { drive, ':', '\\', 0 };
         if (GetDriveTypeA(root) != DRIVE_FIXED ||
             !GetVolumeInformationA(root, NULL, 0, &serial, NULL, NULL, NULL, 0) ||
-            !raw_serial(drive, old8)) {
+            (!c->dry_run && !raw_serial(drive, old8))) {
             sp_log(SP_LOG_ERR, "volume %c: not a readable fixed NTFS volume", drive);
             return 0;
         }
         memset(&rec, 0, sizeof rec);
         rec.drive = drive;
         rec.old_dword = serial;
-        memcpy(rec.old8, old8, 8);
+        if (!c->dry_run) memcpy(rec.old8, old8, 8);
     } else {
-        int n = collect(&rec, 1, c->verbose);
+        int n = collect(&rec, 1, c->verbose, c->dry_run);
         if (!n) {
             sp_log(SP_LOG_ERR, "volume: no NTFS fixed volumes");
             return 0;
@@ -184,16 +199,23 @@ int sp_volume_apply(SP_CTX* c, int restore) {
                (unsigned long)rec.new_dword);
         return 1;
     }
+    /* Journal first: the boot sector write must never be unrollbackable. */
+    j = sp_journal_begin(JV_VOLUME);
+    if (!j) {
+        sp_log(SP_LOG_ERR, "volume: journal alloc failed");
+        return 0;
+    }
+    if (!sp_journal_blob(j, "volume", &rec, sizeof rec, &rec, sizeof rec) ||
+        !sp_journal_commit(j)) {
+        sp_journal_abort(j);
+        sp_log(SP_LOG_ERR, "volume: journal write failed; boot sector untouched");
+        return 0;
+    }
     if (!set_raw_serial(rec.drive, rec.new8)) {
+        sp_journal_remove(JV_VOLUME);
         sp_log(SP_LOG_ERR, "volume %c: boot sector write failed (%lu)",
                rec.drive, GetLastError());
         return 0;
-    }
-    j = sp_journal_begin(JV_VOLUME);
-    if (j) {
-        if (!sp_journal_blob(j, "volume", &rec, sizeof rec, &rec, sizeof rec) ||
-            !sp_journal_commit(j))
-            sp_journal_abort(j);
     }
     sp_log(SP_LOG_OK, "volume %c: serial %08lX -> %08lX (on-disk; active at next mount)",
            rec.drive, (unsigned long)rec.old_dword, (unsigned long)rec.new_dword);
@@ -202,7 +224,7 @@ int sp_volume_apply(SP_CTX* c, int restore) {
 
 int sp_volume_verify(SP_CTX* c) {
     sp_journal* j = sp_journal_open(JV_VOLUME);
-    unsigned spoofed = 0, original = 0, changed = 0;
+    unsigned spoofed = 0, original = 0, changed = 0, unreadable = 0, seen = 0;
     unsigned kind;
     char* name;
     DWORD type, oldlen, newlen;
@@ -216,10 +238,12 @@ int sp_volume_verify(SP_CTX* c) {
         VOL_REC rec;
         unsigned char live[8];
         if (kind != SP_JK_BLOB || newlen != sizeof rec) continue;
+        ++seen;
         memcpy(&rec, newv, sizeof rec);
         if (!raw_serial(rec.drive, live)) {
             sp_log(SP_LOG_WARN,
                    "volume %c: boot sector unreadable (run elevated)", rec.drive);
+            ++unreadable;
             continue;
         }
         if (memcmp(live, rec.new8, 8) == 0) ++spoofed;
@@ -227,7 +251,12 @@ int sp_volume_verify(SP_CTX* c) {
         else ++changed;
     }
     sp_journal_close(j);
-    sp_log(spoofed ? SP_LOG_OK : SP_LOG_WARN,
-           "volume: SPOOFED=%u ORIGINAL=%u CHANGED=%u", spoofed, original, changed);
-    return (int)(original + changed);
+    if (!seen) {
+        sp_log(SP_LOG_WARN, "volume: journal has no volume record");
+        return 1;
+    }
+    sp_log((spoofed && !original && !changed && !unreadable) ? SP_LOG_OK : SP_LOG_WARN,
+           "volume: SPOOFED=%u ORIGINAL=%u CHANGED=%u UNREADABLE=%u",
+           spoofed, original, changed, unreadable);
+    return (int)(original + changed + unreadable);
 }

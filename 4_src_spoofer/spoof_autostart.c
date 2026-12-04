@@ -1,11 +1,10 @@
 /* spoof_autostart.c - re-apply the identity at logon.
  *
- * The driver is pool-mapped through kd2, so it does not survive a reboot and
- * neither does the SMBIOS/disk/TPM rewrite.  Without a logon pass the machine
- * boots back to its real serials while the registry mirrors still carry the
- * spoofed strings - exactly the half-spoofed state the engine now refuses to
- * build.  The task runs the same `cycle` command a reboot requires, in the
- * user's own elevated context so HKCU writes land in the right hive.
+ * Driverless build: the journals survive a reboot, but the mssmbios cache and
+ * the volatile BIOS mirror can be rebuilt from firmware, and a hostname change
+ * only takes effect after a restart.  The logon pass runs `cycle` (restore the
+ * old journals, then apply a fresh identity) in the user's own elevated
+ * context so HKCU writes land in the right hive.
  */
 #define _CRT_SECURE_NO_WARNINGS
 #include "spoof.h"

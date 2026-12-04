@@ -144,8 +144,17 @@ int sp_nic_apply(SP_CTX* c, int restore) {
     if (restore) {
         unsigned drift = 0;
         int n = sp_journal_revert(JV_NIC, c->force, &drift);
-        if (n < 0) {
+        if (n == -1) {
             sp_log(SP_LOG_WARN, "nic: no journal to restore");
+            return 0;
+        }
+        if (n == -2) {
+            sp_log(SP_LOG_ERR, "nic: one or more restore writes failed; journal kept");
+            return 0;
+        }
+        if (drift && !c->force) {
+            sp_log(SP_LOG_WARN,
+                   "nic: %u value(s) drifted; journal kept (use --force)", drift);
             return 0;
         }
         if (adapter_list(list, 16, &count)) {
@@ -153,7 +162,7 @@ int sp_nic_apply(SP_CTX* c, int restore) {
                 if (list[i].instance[0])
                     sp_restart_device(&GUID_DEVCLASS_NET, list[i].instance, 3000);
         }
-        if (!drift) sp_journal_remove(JV_NIC);
+        sp_journal_remove(JV_NIC);
         sp_log(SP_LOG_OK, "nic: restored %d value(s), drift=%u", n, drift);
         return 1;
     }

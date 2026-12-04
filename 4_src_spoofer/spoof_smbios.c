@@ -1,11 +1,11 @@
-/* spoof_smbios.c - firmware (SMBIOS) vector.
+﻿/* spoof_smbios.c - firmware (SMBIOS) vector, registry-only.
  *
  * The table is read with GetSystemFirmwareTable('RSMB'), parsed here, and every
- * identifying string is replaced in place with a same-length value.  The
- * kernel driver maps the physical table (its address comes from a signature in
- * ntoskrnl) and applies the same edits, so WMI, GetSystemFirmwareTable and the
- * mssmbios cache all agree.  The raw blob is also written to
- * HKLM\SYSTEM\CurrentControlSet\Services\mssmbios\Data\SMBiosData.
+ * identifying string is replaced with a same-length value.  Driverless build:
+ * the patched blob is written to the mssmbios cache at
+ * HKLM\SYSTEM\CurrentControlSet\Services\mssmbios\Data\SMBiosData, and the BIOS
+ * mirror vector copies the same strings into HKLM\HARDWARE.  The physical
+ * firmware table is not modified; GetSystemFirmwareTable still returns it.
  */
 #define _CRT_SECURE_NO_WARNINGS
 #include "spoof.h"
@@ -202,32 +202,30 @@ static int raw_looks_valid(const unsigned char* raw, DWORD got) {
            8u + ((const RAW_SMB*)raw)->length <= got;
 }
 
-/* The firmware API is authoritative: the driver patches the physical table the
- * kernel maps for every RSMB query, so a scan after apply sees the replacement.
- * The mssmbios registry value is only a mirror written for tools that read it
- * directly; using it as the scan source would treat a stale mirror as the
- * original identity after a reboot. */
-static int read_raw(unsigned char** out, DWORD* out_len) {
-    static const char* key = "SYSTEM\\CurrentControlSet\\Services\\mssmbios\\Data";
-    unsigned char* reg = NULL;
-    DWORD reglen = 0, regtype = 0;
+static int read_firmware_raw(unsigned char** out, DWORD* out_len) {
     DWORD need, got;
     unsigned char* raw;
     *out = NULL; *out_len = 0;
 
     need = GetSystemFirmwareTable(SMBIOS_RSMB, 0, NULL, 0);
-    if (need >= 12) {
-        raw = (unsigned char*)malloc(need);
-        if (!raw) return 0;
-        got = GetSystemFirmwareTable(SMBIOS_RSMB, 0, raw, need);
-        if (got && raw_looks_valid(raw, got)) {
-            *out = raw;
-            *out_len = got;
-            return 1;
-        }
-        free(raw);
+    if (need < 12) return 0;
+    raw = (unsigned char*)malloc(need);
+    if (!raw) return 0;
+    got = GetSystemFirmwareTable(SMBIOS_RSMB, 0, raw, need);
+    if (got && raw_looks_valid(raw, got)) {
+        *out = raw;
+        *out_len = got;
+        return 1;
     }
+    free(raw);
+    return 0;
+}
 
+static int read_registry_raw(unsigned char** out, DWORD* out_len) {
+    static const char* key = "SYSTEM\\CurrentControlSet\\Services\\mssmbios\\Data";
+    unsigned char* reg = NULL;
+    DWORD reglen = 0, regtype = 0;
+    *out = NULL; *out_len = 0;
     if (sp_reg_get(key, "SMBiosData", &regtype, &reg, &reglen) &&
         regtype == REG_BINARY && raw_looks_valid(reg, reglen)) {
         *out = reg;
@@ -236,6 +234,22 @@ static int read_raw(unsigned char** out, DWORD* out_len) {
     }
     free(reg);
     return 0;
+}
+
+/* Driverless build: the mssmbios cache is the value this build changes, so it
+ * is authoritative for scan, the BIOS mirror vector and verify.  The physical
+ * firmware table is only a fallback for a machine whose cache is unreadable. */
+static int read_raw_ex(unsigned char** out, DWORD* out_len, int prefer_registry) {
+    if (prefer_registry) {
+        if (read_registry_raw(out, out_len)) return 1;
+        return read_firmware_raw(out, out_len);
+    }
+    if (read_firmware_raw(out, out_len)) return 1;
+    return read_registry_raw(out, out_len);
+}
+
+static int read_raw(unsigned char** out, DWORD* out_len) {
+    return read_raw_ex(out, out_len, 1);
 }
 
 static void copy_field(char* dst, size_t cap, const unsigned char* p,
@@ -255,7 +269,9 @@ int sp_smbios_read_id(SP_FW_ID* out) {
     const unsigned char* p;
 
     memset(out, 0, sizeof *out);
-    if (!read_raw(&raw, &got)) return 0;
+    /* Registry first: after sp_smbios_apply the mssmbios cache carries the new
+     * identity, and the BIOS mirror vector must copy that, not the firmware. */
+    if (!read_raw_ex(&raw, &got, 1)) return 0;
     if (got < 12) { free(raw); return 0; }
     table_len = ((RAW_SMB*)raw)->length;
     if (table_len < 16 || 8u + table_len > got) { free(raw); return 0; }
@@ -305,8 +321,9 @@ int sp_smbios_scan(SP_CTX* c, int verbose) {
     c->smbios_scan_ok = 0;
 
     if (!read_raw(&raw, &got)) {
-        sp_log(SP_LOG_ERR, "firmware: GetSystemFirmwareTable failed (%lu)",
-               GetLastError());
+        sp_log(SP_LOG_ERR,
+               "firmware: no valid SMBIOS table (mssmbios cache and firmware "
+               "table both unreadable)");
         return 0;
     }
     c->smbios_old = (unsigned char*)malloc(got);
@@ -332,186 +349,49 @@ static int write_mssmbios(const unsigned char* raw, unsigned len) {
     return sp_reg_set(key, "SMBiosData", REG_BINARY, raw, len);
 }
 
-static int apply_physical(SP_CTX* c, const SP_PATCH* patch, unsigned count,
-                          unsigned reverse, uint64_t* physical, uint64_t* hits,
-                          uint64_t* blocks, uint32_t* stage) {
-    SP_SMBIOS_HDR hdr;
-    SP_REP rep;
-    SP_PATCH* work;
-    unsigned i, len;
-    int rc;
-
-    *physical = 0; *hits = 0; *blocks = 0; *stage = 0;
-    if (!c->have_driver) return 0;
-    work = (SP_PATCH*)malloc(count * sizeof(SP_PATCH));
-    if (!work) return 0;
-    memcpy(work, patch, count * sizeof(SP_PATCH));
-    if (reverse) {
-        for (i = 0; i < count; ++i) {
-            unsigned char tmp[SP_PATCH_OLD];
-            memcpy(tmp, work[i].newb, work[i].len);
-            memcpy(work[i].newb, work[i].old, work[i].len);
-            memcpy(work[i].old, tmp, work[i].len);
-        }
-    }
-    len = ((RAW_SMB*)c->smbios_old)->length;
-    memset(&hdr, 0, sizeof hdr);
-    hdr.count = count;
-    hdr.table_len = len;
-    memcpy(&hdr.expect0, c->smbios_old + 8, 8);
-    rc = sp_chan_smbios(&hdr, work, count, len, &rep, 8000);
-    free(work);
-    if (!rc) return 0;
-    *physical = rep.physical;
-    *hits = rep.hits;
-    *blocks = rep.blocks;
-    *stage = rep.stage;
-    return rep.status >= 0 && rep.stage == SP_ST_SMBIOS_OK;
-}
-
 int sp_smbios_apply(SP_CTX* c, int restore) {
     sp_journal* j;
-    int ok = 1;
 
     if (restore) {
         unsigned char* orig = NULL;
         DWORD origlen = 0;
-        unsigned char* newblob = NULL;
-        DWORD newblob_len = 0;
-        int phys_done = 1;
-        int cache_done = 1;
-        int have_patch_rec = 0;
-
-        /* The patch list and the original blob are separate records, and the
-         * patch record was written first.  Read the original blob in a first
-         * pass so the reverse request can carry the same length and header the
-         * driver's fallback path needs. */
-        j = sp_journal_open(JV_SMBIOS);
-        if (!j) { sp_log(SP_LOG_WARN, "firmware: no journal to restore"); return 0; }
-        {
-            unsigned kind;
-            char* name;
-            DWORD type, oldlen, newlen;
-            unsigned char *oldv, *newv;
-            int absent;
-            while (sp_journal_next(j, &kind, &name, &type, &oldv, &oldlen,
-                                  &absent, &newv, &newlen)) {
-                if (kind != SP_JK_BLOB || strcmp(name, "mssmbios") != 0) continue;
-                if (!oldv || oldlen < 12) continue;
-                orig = (unsigned char*)malloc(oldlen);
-                if (orig) { memcpy(orig, oldv, oldlen); origlen = oldlen; }
-                if (newv && newlen) {
-                    newblob = (unsigned char*)malloc(newlen);
-                    if (newblob) { memcpy(newblob, newv, newlen); newblob_len = newlen; }
-                }
-            }
-        }
-        sp_journal_close(j);
+        unsigned kind;
+        char* name;
+        DWORD type, oldlen, newlen;
+        unsigned char *oldv, *newv;
+        int absent;
 
         j = sp_journal_open(JV_SMBIOS);
-        if (j) {
-            unsigned kind;
-            char* name;
-            DWORD type, oldlen, newlen;
-            unsigned char *oldv, *newv;
-            int absent;
-            while (sp_journal_next(j, &kind, &name, &type, &oldv, &oldlen,
-                                  &absent, &newv, &newlen)) {
-                unsigned n, i;
-                SP_PATCH* rev;
-                if (kind != SP_JK_BLOB || strcmp(name, "patches") != 0) continue;
-                if (oldlen < sizeof(unsigned)) continue;
-                memcpy(&n, oldv, sizeof n);
-                if (!n || oldlen < sizeof n + n * sizeof(SP_PATCH)) continue;
-                have_patch_rec = 1;
-                rev = (SP_PATCH*)malloc(n * sizeof(SP_PATCH));
-                if (!rev) { phys_done = 0; continue; }
-                memcpy(rev, oldv + sizeof n, n * sizeof(SP_PATCH));
-                for (i = 0; i < n; ++i) {
-                    unsigned char tmp[SP_PATCH_OLD];
-                    memcpy(tmp, rev[i].newb, rev[i].len);
-                    memcpy(rev[i].newb, rev[i].old, rev[i].len);
-                    memcpy(rev[i].old, tmp, rev[i].len);
-                }
-                if (c->have_driver) {
-                    SP_SMBIOS_HDR hdr;
-                    SP_REP rep;
-                    unsigned tlen = 0;
-                    memset(&hdr, 0, sizeof hdr);
-                    hdr.count = n;
-                    if (orig && origlen >= 12) {
-                        unsigned l = ((RAW_SMB*)orig)->length;
-                        if (l >= 16 && 8u + l <= origlen) {
-                            hdr.table_len = l;
-                            memcpy(&hdr.expect0, orig + 8, 8);
-                            tlen = l;
-                        }
-                    }
-                    if (sp_chan_smbios(&hdr, rev, n, tlen, &rep, 5000) &&
-                        rep.status >= 0 && rep.stage == SP_ST_SMBIOS_OK)
-                        sp_log(SP_LOG_INFO, "firmware: physical table restored");
-                    else {
-                        phys_done = 0;
-                        sp_log(SP_LOG_WARN, "firmware: reverse patch stage 0x%x", rep.stage);
-                    }
-                }
-                free(rev);
-            }
-            sp_journal_close(j);
-        }
-
-        if (!phys_done && have_patch_rec) {
-            /* The reverse request only rewrites bytes that still carry the
-             * spoofed guard.  After a reboot the table already holds the
-             * firmware's own strings, so the guard does not match and the
-             * driver reports drift; confirm against the live table before
-             * keeping the journal.  This runs before the cache write so a
-             * still-patched cache cannot be masked by the restore itself. */
-            unsigned char* live = NULL;
-            DWORD live_len = 0;
-            if (!read_raw(&live, &live_len))
-                sp_log(SP_LOG_WARN, "firmware: cannot read the live table; "
-                                    "journal kept");
-            else if (orig && live_len == origlen &&
-                     memcmp(live, orig, live_len) == 0) {
-                phys_done = 1;
-                sp_log(SP_LOG_INFO, "firmware: live table already holds the originals");
-            } else if (newblob && live_len == newblob_len &&
-                       memcmp(live, newblob, live_len) == 0) {
-                sp_log(SP_LOG_WARN, "firmware: live table is still spoofed");
-            } else if (c->force) {
-                phys_done = 1;
-                sp_log(SP_LOG_WARN, "firmware: accepting a table that matches "
-                                    "neither journal side (--force)");
-            } else {
-                sp_log(SP_LOG_WARN, "firmware: live table matches neither journal "
-                                    "side; re-run with --force to accept it");
-            }
-            free(live);
-        }
-
-        if (orig) {
-            if (!write_mssmbios(orig, origlen)) {
-                sp_log(SP_LOG_WARN, "firmware: mssmbios cache restore failed (%lu)",
-                       GetLastError());
-                cache_done = 0;
-            }
-            free(orig);
-        }
-        free(newblob);
-        if (!phys_done || !cache_done) {
-            if (!phys_done)
-                sp_log(SP_LOG_WARN, "firmware: physical table is still patched; journal kept "
-                                    "(load the driver and re-run restore, or reboot)");
-            else
-                sp_log(SP_LOG_WARN, "firmware: mssmbios cache not restored; journal kept");
+        if (!j) {
+            sp_log(SP_LOG_WARN, "firmware: no journal to restore");
             return 0;
         }
+        while (sp_journal_next(j, &kind, &name, &type, &oldv, &oldlen,
+                              &absent, &newv, &newlen)) {
+            if (kind != SP_JK_BLOB || strcmp(name, "mssmbios") != 0) continue;
+            if (!oldv || oldlen < 12) continue;
+            orig = (unsigned char*)malloc(oldlen);
+            if (!orig) break;
+            memcpy(orig, oldv, oldlen);
+            origlen = oldlen;
+            break;
+        }
+        sp_journal_close(j);
+        if (!orig) {
+            sp_log(SP_LOG_WARN, "firmware: journal has no original blob");
+            return 0;
+        }
+        if (!write_mssmbios(orig, origlen)) {
+            sp_log(SP_LOG_WARN, "firmware: mssmbios cache restore failed (%lu)",
+                   GetLastError());
+            free(orig);
+            return 0;
+        }
+        free(orig);
         sp_journal_remove(JV_SMBIOS);
-        sp_log(SP_LOG_OK, "firmware: restored");
+        sp_log(SP_LOG_OK, "firmware: mssmbios cache restored (registry-only)");
         return 1;
     }
-
     if (!c->smbios_scan_ok && !sp_smbios_scan(c, c->verbose)) return 0;
     if (!c->smbios_patch_count) {
         sp_log(SP_LOG_WARN, "firmware: nothing to patch");
@@ -532,15 +412,9 @@ int sp_smbios_apply(SP_CTX* c, int restore) {
                c->smbios_patch_count);
         return 1;
     }
-    if (!c->have_driver) {
-        sp_log(SP_LOG_ERR, "firmware: kernel driver is required for the physical table");
-        c->errors++;
-        return 0;
-    }
-
-    /* Journal before touching the firmware: the record is what makes a restore
-     * possible, so it must exist before the first byte changes.  If the patch
-     * request then fails, nothing was written and the journal is removed. */
+    /* Registry-only: journal the original and the patched blob, then write the
+     * patched blob to the mssmbios cache.  The BIOS mirror vector runs next and
+     * copies the same strings into HKLM\HARDWARE\DESCRIPTION\System\BIOS. */
     j = sp_journal_begin(JV_SMBIOS);
     if (!j) {
         sp_log(SP_LOG_ERR, "firmware: journal alloc failed");
@@ -571,37 +445,27 @@ int sp_smbios_apply(SP_CTX* c, int restore) {
         return 0;
     }
 
-    {
-        uint64_t physical, hits, blocks;
-        uint32_t stage;
-        if (!apply_physical(c, c->smbios_patch, c->smbios_patch_count, 0,
-                            &physical, &hits, &blocks, &stage)) {
-            sp_log(SP_LOG_ERR, "firmware: driver refused patches (stage 0x%x, hits=%llu, blocks=%llu)",
-                   stage, (unsigned long long)hits, (unsigned long long)blocks);
-            sp_journal_remove(JV_SMBIOS);
-            c->errors++;
-            return 0;
-        }
-        sp_log(SP_LOG_OK, "firmware: table 0x%llx, %llu field(s) patched, %llu drift",
-               (unsigned long long)physical, (unsigned long long)hits,
-               (unsigned long long)blocks);
-    }
-
-    if (write_mssmbios(c->smbios_new, c->smbios_new_len))
-        sp_log(SP_LOG_OK, "firmware: mssmbios cache updated");
-    else {
-        sp_log(SP_LOG_WARN, "firmware: mssmbios cache write failed (%lu)",
+    if (write_mssmbios(c->smbios_new, c->smbios_new_len)) {
+        sp_log(SP_LOG_OK, "firmware: mssmbios cache updated (%u field(s), registry-only)",
+               c->smbios_patch_count);
+    } else {
+        sp_log(SP_LOG_ERR, "firmware: mssmbios cache write failed (%lu)",
                GetLastError());
-        ok = 0;
+        sp_journal_remove(JV_SMBIOS);
+        c->errors++;
+        return 0;
     }
 
-    return ok;
+    sp_log(SP_LOG_WARN,
+           "firmware: registry-only - GetSystemFirmwareTable still returns the "
+           "physical table; Windows may rebuild this cache at boot");
+    return 1;
 }
 
 int sp_smbios_verify(SP_CTX* c) {
     unsigned char* raw;
     DWORD got;
-    unsigned spoofed = 0, original = 0, changed = 0;
+    unsigned spoofed = 0, original = 0, changed = 0, recs = 0;
     sp_journal* j;
     unsigned kind;
     char* name;
@@ -610,7 +474,12 @@ int sp_smbios_verify(SP_CTX* c) {
     int absent;
 
     (void)c;
-    if (!read_raw(&raw, &got)) { sp_log(SP_LOG_WARN, "firmware: unreadable"); return 0; }
+    /* The physical table was never patched in this build; the mssmbios cache is
+     * the live value the registry consumers see. */
+    if (!read_registry_raw(&raw, &got)) {
+        sp_log(SP_LOG_WARN, "firmware: mssmbios registry cache unreadable");
+        return 1;
+    }
     j = sp_journal_open(JV_SMBIOS);
     if (!j) {
         free(raw);
@@ -620,12 +489,17 @@ int sp_smbios_verify(SP_CTX* c) {
     while (sp_journal_next(j, &kind, &name, &type, &oldv, &oldlen, &absent,
                           &newv, &newlen)) {
         if (kind != SP_JK_BLOB || strcmp(name, "mssmbios") != 0) continue;
+        ++recs;
         if (newlen == got && memcmp(raw, newv, got) == 0) ++spoofed;
         else if (oldlen == got && memcmp(raw, oldv, got) == 0) ++original;
         else ++changed;
     }
     sp_journal_close(j);
     free(raw);
+    if (!recs) {
+        sp_log(SP_LOG_WARN, "firmware: journal has no mssmbios record");
+        return 1;
+    }
     sp_log(original ? SP_LOG_WARN : (spoofed ? SP_LOG_OK : SP_LOG_WARN),
            "firmware: SPOOFED=%u ORIGINAL=%u CHANGED=%u",
            spoofed, original, changed);

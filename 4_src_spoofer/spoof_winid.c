@@ -39,7 +39,16 @@ int sp_winid_apply(SP_CTX* c, int restore) {
     if (restore) {
         unsigned drift = 0;
         int n = sp_journal_revert(JV_WINID, c->force, &drift);
-        if (n < 0) { sp_log(SP_LOG_WARN, "winid: no journal to restore"); return 0; }
+        if (n == -1) { sp_log(SP_LOG_WARN, "winid: no journal to restore"); return 0; }
+        if (n == -2) {
+            sp_log(SP_LOG_ERR, "winid: one or more restore writes failed; journal kept");
+            return 0;
+        }
+        if (drift && !c->force) {
+            sp_log(SP_LOG_WARN,
+                   "winid: %u value(s) drifted; journal kept (use --force)", drift);
+            return 0;
+        }
         sp_log(SP_LOG_OK, "winid: restored %d value(s), drift=%u", n, drift);
         return 1;
     }

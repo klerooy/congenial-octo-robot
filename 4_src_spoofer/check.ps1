@@ -1,4 +1,4 @@
-# check.ps1 - safe verification for RRSpoof.
+# check.ps1 - safe verification for the driverless RRSpoof build.
 # Runs only read-only actions and dry runs. Nothing on the machine is changed.
 # Usage: powershell -ExecutionPolicy Bypass -File .\check.ps1
 #        (or: .\check.ps1 from a PowerShell prompt in this folder)
@@ -35,17 +35,42 @@ Write-Host ("binary: {0}" -f $exe)
 Write-Host ""
 
 Check 'selftest' 'selftest: PASS' $null { & $exe selftest } 0
-Check 'help lists --no-driver and --driver' '--no-driver' $null { & $exe --help } 0
-Check 'status is readable' 'admin:' $null { & $exe status } 0
+Check 'help lists new vector flags' '--no-extra' $null { & $exe --help } 0
+Check 'help lists trace/hostname flags' '--no-traces[\s\S]*--no-hostname' $null { & $exe --help } 0
+Check 'status is driverless' 'driver: driverless build' $null { & $exe status } 0
+Check 'status journals include extra and hostname' 'extra=.*hostname=' $null { & $exe status } 0
 
-Check 'apply --no-driver drops disk/firmware/tpm' 'disk=0 firmware=0.*tpm=0' 'disk=0 firmware=0.*tpm=1' {
+Check '--no-driver keeps every vector (inert flag)' 'disk=1 firmware=1.*tpm=1' $null {
     & $exe apply --no-driver --dry-run
 } 0
-Check 'no-driver warning is emitted' '--no-driver drops the disk' $null {
+Check '--no-driver does not warn about dropping vectors' $null 'drops the disk' {
     & $exe apply --no-driver --dry-run
 } 0
-Check '--no-driver overrides --driver' '--no-driver overrides --driver' $null {
-    & $exe apply --no-driver --driver --dry-run
+Check '--driver is accepted and inert' 'driverless' $null {
+    & $exe apply --driver --dry-run
+} 0
+Check '--no-extra disables only extra' 'extra=0 traces=1 hostname=1' $null {
+    & $exe apply --no-extra --dry-run
+} 0
+Check '--no-traces disables only traces' 'extra=1 traces=0 hostname=1' $null {
+    & $exe apply --no-traces --dry-run
+} 0
+Check '--no-hostname disables only hostname' 'extra=1 traces=1 hostname=0' $null {
+    & $exe apply --no-hostname --dry-run
+} 0
+Check 'apply dry run plans hostname rotation' 'hostname: .* -> ' $null {
+    & $exe apply --dry-run
+} 0
+Check 'apply dry run plans trace cleanup' 'traces: would clean' $null {
+    & $exe apply --dry-run
+} 0
+Check 'apply dry run plans volume rotation' 'volume [A-Z]: serial [0-9A-F]+ -> [0-9A-F]+' $null {
+    & $exe apply --dry-run
+} 0
+Check 'binary has no driver payload' 'no driver payload' $null {
+    $s = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+    if ($s -match 'kd2|spoof_drv|kernel-mode') { 'driver payload present' }
+    else { 'no driver payload' }
 } 0
 Check 'cycle --dry-run writes nothing' 'cycle: dry run - nothing is written' $null {
     & $exe cycle --dry-run
@@ -53,9 +78,11 @@ Check 'cycle --dry-run writes nothing' 'cycle: dry run - nothing is written' $nu
 Check 'restore --dry-run leaves journals alone' 'left untouched' 'restore: done' {
     & $exe restore --dry-run
 } 0
-Check 'preflight reports forced driver separately' '--driver was requested' $null {
-    & $exe preflight --driver --no-disk --no-firmware --no-tpm
+Check 'preflight is driverless' 'preflight: vectors .* \(driverless\)' $null {
+    & $exe preflight --no-disk --no-firmware --no-tpm --no-bios-registry
 } $null
+Check 'stat reports no kernel hook' 'no kernel hook' $null { & $exe stat } 0
+Check 'dump reports no kernel hook' 'no kernel hook' $null { & $exe dump } 0
 
 # A dry run must not touch the live MachineGuid.
 $guidPath = 'HKLM:\SOFTWARE\Microsoft\Cryptography'

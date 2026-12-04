@@ -1,18 +1,21 @@
 /* spoof.h - shared definitions for the RR hardware-identity spoofer.
  *
- * One engine, one set of vector modules.  The CLI and the GUI both call the
- * engine; spoof_chan.c talks to the manually-mapped kernel driver.
+ * Driverless build.  Every vector writes registry keys, files or the NTFS boot
+ * sector; no kernel driver is loaded, mapped or referenced.
  *
  * Identity vectors:
- *   disk      - serial/model/revision returned by IOCTL_STORAGE_QUERY_PROPERTY
- *   firmware  - SMBIOS strings, applied to the physical table and mssmbios
- *               registry cache
+ *   disk      - PnP cache model strings (IOCTL serial needs a driver)
+ *   firmware  - SMBIOS strings written to the mssmbios registry cache
  *   biosreg   - HKLM\HARDWARE\DESCRIPTION\System\BIOS mirror
- *   nic       - MAC, through the driver's NetworkAddress value + restart
- *   gpu       - class-key strings, PnP properties, video memory
+ *   nic       - MAC, through the adapter's NetworkAddress value + restart
+ *   gpu       - class-key strings and PnP properties (opt-in)
  *   monitor   - EDID override blocks + display restart
  *   winid     - MachineGuid, ProductId, SQM id, install timestamps
  *   volume    - NTFS volume serial in the boot sector
+ *   tpm       - cached firmware version and endorsement public key
+ *   extra     - HwProfileGuid, BuildGUID, SusClientId, InstallationID
+ *   traces    - game analytics/crash files that cache old device ids
+ *   hostname  - Windows computer name
  */
 #ifndef RR_SPOOF_H
 #define RR_SPOOF_H
@@ -22,7 +25,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define SPOOF_VERSION "1.1"
+#define SPOOF_VERSION "2.0-driverless"
 
 /* Vector bits.  The GUI and CLI use the same masks. */
 #define VEC_DISK        0x0001u
@@ -35,7 +38,10 @@
 #define VEC_VOLUME      0x0080u
 #define VEC_MACHINE_SID 0x0100u
 #define VEC_TPM         0x0200u
-#define VEC_ALL         0x03FFu
+#define VEC_EXTRA       0x0400u
+#define VEC_TRACES      0x0800u
+#define VEC_HOSTNAME    0x1000u
+#define VEC_ALL         0x1FFFu
 
 /* Journal vectors are numbered, one journal per vector. */
 #define JV_DISK    1u
@@ -48,6 +54,9 @@
 #define JV_VOLUME  8u
 #define JV_MSID    9u
 #define JV_TPM     10u
+#define JV_EXTRA   11u
+#define JV_TRACES  12u
+#define JV_HOSTNAME 13u
 
 #define SP_MAX_DISKS       16
 #define SP_MAX_PATCHES     192
@@ -185,15 +194,17 @@ typedef struct {
 /* Engine context.  All vector functions read the selection from here. */
 typedef struct {
     unsigned vectors;
-    int      have_driver;
     int      force;
     int      dry_run;
     int      verbose;
-    int      no_driver;   /* never map the kernel driver, even for restore */
-    int      force_driver; /* --driver: map it even when no vector needs it */
+    int      no_driver;   /* retained for CLI compatibility; always 1 */
     int      machine_sid;
     int      tpm_quote_key;
     char     volume[8];
+    char     old_hostname[256];
+    char     new_hostname[256];
+    int      traces_cleaned;
+    int      keep_hostname;   /* cycle: leave an already-applied hostname alone */
 
     SP_DISK_SET disk;
     int      disk_scan_ok;
@@ -275,6 +286,8 @@ int  sp_journal_next(sp_journal* j, unsigned* kind, char** name, DWORD* type,
 void sp_journal_close(sp_journal* j);
 int  sp_journal_remove(unsigned vector);
 int  sp_journal_exists(unsigned vector);
+/* Returns -1 when there is no journal, -2 when at least one restore write
+ * failed (journal kept), otherwise the number of settled records. */
 int  sp_journal_revert(unsigned vector, int force, unsigned* drift);
 int  sp_journal_verify(unsigned vector, unsigned* spoofed, unsigned* original,
                        unsigned* changed);
@@ -331,6 +344,16 @@ int sp_volume_verify(SP_CTX* c);
 int sp_tpm_scan(SP_CTX* c, int verbose);
 int sp_tpm_apply(SP_CTX* c, int restore);
 int sp_tpm_verify(SP_CTX* c);
+int sp_tpm_present(void);
+
+int sp_extra_apply(SP_CTX* c, int restore);
+int sp_extra_verify(SP_CTX* c);
+
+int sp_traces_apply(SP_CTX* c, int restore);
+int sp_traces_verify(SP_CTX* c);
+
+int sp_hostname_apply(SP_CTX* c, int restore);
+int sp_hostname_verify(SP_CTX* c);
 
 /* ---- channel client ---------------------------------------------------- */
 int  sp_chan_ping(int timeout_ms, SP_REP* out);

@@ -105,13 +105,24 @@ int sp_gpu_apply(SP_CTX* c, int restore) {
         }
         {
             int n = sp_journal_revert(JV_GPU, c->force, &drift);
-            if (n < 0) {
+            if (n == -1) {
                 sp_log(SP_LOG_WARN, "gpu: no journal to restore");
+                return 0;
+            }
+            if (n == -2) {
+                sp_log(SP_LOG_ERR,
+                       "gpu: one or more restore writes failed; journal kept");
+                return 0;
+            }
+            if (drift && !c->force) {
+                sp_log(SP_LOG_WARN,
+                       "gpu: %u value(s) drifted; journal kept (use --force)",
+                       drift);
                 return 0;
             }
         }
         sp_restart_device(&GUID_DEVCLASS_DISPLAY, NULL, 3000);
-        if (!drift) sp_journal_remove(JV_GPU);
+        sp_journal_remove(JV_GPU);
         sp_log(SP_LOG_OK, "gpu: restored, drift=%u", drift);
         return 1;
     }

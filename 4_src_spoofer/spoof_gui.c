@@ -22,6 +22,9 @@
 #define ID_TPMQK     1012
 #define ID_DRYRUN    1013
 #define ID_NODRIVER  1014
+#define ID_EXTRA     1015
+#define ID_TRACES    1016
+#define ID_HOSTNAME  1017
 #define ID_SCAN      1020
 #define ID_APPLY     1021
 #define ID_VERIFY    1022
@@ -88,6 +91,9 @@ static unsigned selected_vectors(void) {
     if (SendMessageA(GetDlgItem(g_win, ID_WINID), BM_GETCHECK, 0, 0) == BST_CHECKED) v |= VEC_WINID;
     if (SendMessageA(GetDlgItem(g_win, ID_VOLUME), BM_GETCHECK, 0, 0) == BST_CHECKED) v |= VEC_VOLUME;
     if (SendMessageA(GetDlgItem(g_win, ID_TPM), BM_GETCHECK, 0, 0) == BST_CHECKED) v |= VEC_TPM;
+    if (SendMessageA(GetDlgItem(g_win, ID_EXTRA), BM_GETCHECK, 0, 0) == BST_CHECKED) v |= VEC_EXTRA;
+    if (SendMessageA(GetDlgItem(g_win, ID_TRACES), BM_GETCHECK, 0, 0) == BST_CHECKED) v |= VEC_TRACES;
+    if (SendMessageA(GetDlgItem(g_win, ID_HOSTNAME), BM_GETCHECK, 0, 0) == BST_CHECKED) v |= VEC_HOSTNAME;
     return v;
 }
 
@@ -101,14 +107,7 @@ static DWORD WINAPI worker(LPVOID param) {
     c.tpm_quote_key = job->tpm_quote_key;
     c.verbose = 1;
     c.dry_run = job->dry_run;
-    if (job->no_driver) {
-        c.no_driver = 1;
-        if (c.vectors & (VEC_DISK | VEC_FIRMWARE | VEC_TPM)) {
-            c.vectors &= ~(VEC_DISK | VEC_FIRMWARE | VEC_TPM);
-            sp_log(SP_LOG_WARN,
-                   "no-driver: disk, firmware and tpm vectors ignored");
-        }
-    }
+    c.no_driver = 1;              /* build is always driverless */
     if (job->volume[0]) strcpy_s(c.volume, sizeof c.volume, job->volume);
     if (job->op == 1) result = sp_engine_scan(&c);
     else if (job->op == 2) result = sp_engine_apply(&c);
@@ -133,7 +132,7 @@ static void start_job(int op) {
     job->machine_sid = SendMessageA(GetDlgItem(g_win, ID_MSID), BM_GETCHECK, 0, 0) == BST_CHECKED;
     job->tpm_quote_key = SendMessageA(GetDlgItem(g_win, ID_TPMQK), BM_GETCHECK, 0, 0) == BST_CHECKED;
     job->dry_run = SendMessageA(GetDlgItem(g_win, ID_DRYRUN), BM_GETCHECK, 0, 0) == BST_CHECKED;
-    job->no_driver = SendMessageA(GetDlgItem(g_win, ID_NODRIVER), BM_GETCHECK, 0, 0) == BST_CHECKED;
+    job->no_driver = 1;
     {
         int sel = (int)SendMessageA(g_combo, CB_GETCURSEL, 0, 0);
         if (sel > 0) {
@@ -176,8 +175,8 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CREATE: {
         int x = 16, y = 14, i;
         static const struct { const char* text; int id; } boxes[] = {
-            { "Disk serial / model / firmware", ID_DISK },
-            { "Firmware (SMBIOS table + mssmbios cache)", ID_FIRMWARE },
+            { "Disk model strings (PnP cache; IOCTL serial needs a driver)", ID_DISK },
+            { "Firmware (mssmbios registry cache)", ID_FIRMWARE },
             { "BIOS registry mirror", ID_BIOSREG },
             { "Network adapter MAC", ID_NIC },
             { "GPU identity", ID_GPU },
@@ -185,18 +184,22 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             { "Windows identity", ID_WINID },
             { "Volume serial", ID_VOLUME },
             { "TPM firmware + endorsement key", ID_TPM },
+            { "Extra fingerprints (HwProfileGuid/BuildGUID/SusClientId)", ID_EXTRA },
+            { "Game traces (analytics, crash, device-id files)", ID_TRACES },
+            { "Hostname rotation", ID_HOSTNAME },
             { "TPM quote key (EAC re-key, advanced)", ID_TPMQK },
             { "Machine SID (advanced, not applied)", ID_MSID },
             { "Dry run (show changes, write nothing)", ID_DRYRUN },
-            { "No kernel driver (skip disk/firmware/TPM)", ID_NODRIVER }
+            { "Driverless mode (always on)", ID_NODRIVER }
         };
         SetWindowTextA(h, "RRSpoof " SPOOF_VERSION);
         for (i = 0; i < (int)(sizeof boxes / sizeof boxes[0]); ++i) {
-            HWND cb = mk("BUTTON", boxes[i].text, BS_AUTOCHECKBOX, x, y, 400, 22,
+            HWND cb = mk("BUTTON", boxes[i].text, BS_AUTOCHECKBOX, x, y, 440, 22,
                          boxes[i].id);
             SendMessageA(cb, BM_SETCHECK,
                          (boxes[i].id == ID_MSID || boxes[i].id == ID_TPMQK)
                              ? BST_UNCHECKED : BST_CHECKED, 0);
+            if (boxes[i].id == ID_NODRIVER) EnableWindow(cb, FALSE);
             y += 26;
         }
         mk("STATIC", "Volume:", WS_VISIBLE, x, y + 6, 60, 20, -1);
@@ -213,7 +216,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         g_buttons[6] = mk("BUTTON", "Selftest", BS_PUSHBUTTON, x + 480, y, 74, 28, ID_SELFTEST);
         g_status = mk("STATIC", "ready", WS_VISIBLE, x, y + 36, 300, 20, -1);
         g_log = mk("EDIT", "", WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-                   16, y + 62, 660, 258, -1);
+                   16, y + 62, 660, 220, -1);
         return 0;
     }
     case WM_COMMAND:
@@ -256,7 +259,7 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 int sp_gui_run(void) {
     WNDCLASSA wc;
     MSG msg;
-    RECT r = { 0, 0, 692, 720 };
+    RECT r = { 0, 0, 692, 800 };
 
     memset(&wc, 0, sizeof wc);
     wc.lpfnWndProc = wnd_proc;

@@ -1,21 +1,12 @@
-/* spoof_tpm.c - TPM identity vector.
+/* spoof_tpm.c - TPM identity vector, registry-only.
  *
- * Two halves that must agree:
- *
- *   - the registry mirror Windows keeps for the TPM service: the firmware
- *     version strings and the cached endorsement public key (a CNG
- *     BCRYPT_RSAKEY_BLOB named "RSA1"), plus, optionally, the EAC platform
- *     quote key so the anti-cheat re-provisions its own TPM identity;
- *
- *   - the live TPM path.  The kernel driver hooks the TPM function driver's
- *     IRP_MJ_DEVICE_CONTROL and rewrites TPM2_GetCapability property values
- *     (manufacturer, vendor strings, firmware versions) and the endorsement
- *     key returned by TPM2_ReadPublic, recomputing the object Name so the
- *     reply stays self-consistent.
- *
- * The EK public key is generated once here and used for both halves, so a
- * reader that consults the registry and one that talks to the TPM see the
- * same key.
+ * Driverless build: this rewrites the registry mirror Windows keeps for the
+ * TPM service - the firmware version strings and the cached endorsement
+ * public key (a CNG BCRYPT_RSAKEY_BLOB named "RSA1"), plus, optionally, the
+ * EAC platform quote key so the anti-cheat re-provisions its own TPM
+ * identity.  A live TPM2_GetCapability/ReadPublic query still sees the real
+ * device; there is no kernel hook.  A machine whose firmware exposes no TPM
+ * is skipped instead of failing the vector.
  */
 #define _CRT_SECURE_NO_WARNINGS
 #include "spoof.h"
@@ -30,7 +21,6 @@
 #define TPM_QK    "SYSTEM\\CurrentControlSet\\Services\\TPM\\PlatformQuoteKeys"
 
 #define EK_BLOB_LEN 283
-#define DEFAULT_MANUFACTURER 0x414D4400u   /* 'AMD\0' */
 
 static void put_le32(unsigned char* p, uint32_t v) {
     p[0] = (unsigned char)v;
@@ -97,6 +87,20 @@ static int jset(sp_journal* j, const char* path, const char* name,
     return ok;
 }
 
+/* A firmware TPM that is disabled in BIOS leaves no WMI manufacturer value and
+ * no cached endorsement key.  There is nothing to spoof in that state, and
+ * failing the vector would make preflight fail for a machine that simply has no
+ * TPM. */
+int sp_tpm_present(void) {
+    DWORD man = 0;
+    unsigned char* ek = NULL;
+    DWORD ekl = 0, ekt = 0;
+    int has_tpm = sp_reg_get_dword(TPM_WMI, "TaskManufacturerId", &man);
+    int has_ek = sp_reg_get(TPM_ENDOR, "EkPub", &ekt, &ek, &ekl);
+    free(ek);
+    return has_tpm || has_ek;
+}
+
 int sp_tpm_scan(SP_CTX* c, int verbose) {
     DWORD man = 0, ekt = 0, ekl = 0;
     unsigned char* ek = NULL;
@@ -134,18 +138,26 @@ int sp_tpm_scan(SP_CTX* c, int verbose) {
 }
 
 int sp_tpm_apply(SP_CTX* c, int restore) {
-    SP_REP rep;
+    if (!restore && !sp_tpm_present()) {
+        sp_log(SP_LOG_INFO, "tpm: device absent (disabled in firmware) - skipping");
+        return 1;               /* success: nothing to spoof */
+    }
 
     if (restore) {
-        SP_TPM_HDR z;
         unsigned drift = 0;
         int n;
-        memset(&z, 0, sizeof z);
-        z.enabled = 0;
-        if (sp_driver_ready()) sp_chan_tpm(&z, &rep, 3000);
         n = sp_journal_revert(JV_TPM, c->force, &drift);
-        if (n < 0) {
+        if (n == -1) {
             sp_log(SP_LOG_WARN, "tpm: no journal to restore");
+            return 0;
+        }
+        if (n == -2) {
+            sp_log(SP_LOG_ERR, "tpm: one or more restore writes failed; journal kept");
+            return 0;
+        }
+        if (drift && !c->force) {
+            sp_log(SP_LOG_WARN,
+                   "tpm: %u value(s) drifted; journal kept (use --force)", drift);
             return 0;
         }
         sp_log(drift ? SP_LOG_WARN : SP_LOG_OK,
@@ -154,24 +166,20 @@ int sp_tpm_apply(SP_CTX* c, int restore) {
     }
 
     {
-        DWORD man = 0, ekt = 0, ekl = 0;
+        DWORD ekt = 0, ekl = 0;
         unsigned char* ek = NULL;
         unsigned char newpub[EK_BLOB_LEN];
         char fw[64] = "", newfw[64];
         int v[4];
-        SP_TPM_HDR h;
         sp_journal* j;
         int wrote = 0;
-        DWORD explen;
 
-        sp_reg_get_dword(TPM_WMI, "TaskManufacturerId", &man);
-        if (!man) man = DEFAULT_MANUFACTURER;
         if (!sp_reg_get_str(TPM_WMI, "TaskFirmwareVersion", fw, sizeof fw) || !fw[0])
             strcpy_s(fw, sizeof fw, "1.0.0.0");
         if (!ver_parse(fw, v)) { v[0] = 1; v[1] = 0; v[2] = 0; v[3] = 0; }
         /* AMD fTPM builds read 3.9x.y.z.  Keep a plausible major and move the
-         * minor, build and revision so the WMI strings and the live
-         * TPM_PT_FIRMWARE_VERSION_1/2 pair both move together. */
+         * minor, build and revision so the cached WMI strings look like a
+         * normal firmware update. */
         {
             int old1 = v[1], pick, k;
             if (v[0] != 3 || old1 < 90 || old1 > 99) { v[0] = 3; old1 = 95; }
@@ -193,8 +201,8 @@ int sp_tpm_apply(SP_CTX* c, int restore) {
             sp_log(SP_LOG_INFO, "tpm: firmware %s -> %s", fw, newfw);
             sp_log(SP_LOG_INFO, "tpm: EK cache %s, rotate public modulus",
                    (ek && ekl) ? "present" : "absent");
-            sp_log(SP_LOG_INFO, "tpm: live GetCapability/ReadPublic rewrite %s",
-                   c->tpm_quote_key ? "+ EAC quote key rotation" : "(quote key kept)");
+            sp_log(SP_LOG_INFO, "tpm: live queries stay real; quote key %s",
+                   c->tpm_quote_key ? "rotation requested" : "kept");
             free(ek);
             return 1;
         }
@@ -248,31 +256,10 @@ int sp_tpm_apply(SP_CTX* c, int restore) {
         }
         sp_log(SP_LOG_OK, "tpm: firmware %s -> %s", fw, newfw);
 
-        /* Live half.  Without the driver the registry values still change, but
-         * a direct TPM query would see the real key; report that. */
-        memset(&h, 0, sizeof h);
-        h.enabled = 1;
-        h.flags = 3;                       /* GetCapability + ReadPublic */
-        h.manufacturer = man;
-        h.vendor1 = 0;                     /* vendor strings stay as reported */
-        h.fw1 = ((uint32_t)v[0] << 16) | (uint32_t)v[1];
-        h.fw2 = ((uint32_t)v[2] << 16) | (uint32_t)v[3];
-        h.ek_type = 1;                     /* RSA-2048 */
-        explen = get_le32(newpub + 8);
-        if (explen < 1 || explen > 8) explen = 3;
-        memcpy(h.ek_modulus, newpub + 24 + explen, 256);
-
         free(ek);
-
-        if ((c->have_driver || sp_driver_ready()) &&
-            sp_chan_tpm(&h, &rep, 4000) && rep.status >= 0) {
-            sp_log(SP_LOG_OK,
-                   "tpm: hook armed (stage 0x%02X), hardware properties spoofed",
-                   rep.stage);
-        } else {
-            sp_log(SP_LOG_WARN,
-                   "tpm: driver hook not armed - registry spoofed, live TPM still real");
-        }
+        sp_log(SP_LOG_INFO,
+               "tpm: registry-only (driverless) - cached firmware and EK "
+               "changed; live TPM queries still see the real device");
         return 1;
     }
 }

@@ -92,9 +92,20 @@ int sp_monitor_apply(SP_CTX* c, int restore) {
     if (restore) {
         unsigned drift = 0;
         int n = sp_journal_revert(JV_MONITOR, c->force, &drift);
-        if (n < 0) { sp_log(SP_LOG_WARN, "monitor: no journal to restore"); return 0; }
+        if (n == -1) { sp_log(SP_LOG_WARN, "monitor: no journal to restore"); return 0; }
+        if (n == -2) {
+            sp_log(SP_LOG_ERR,
+                   "monitor: one or more restore writes failed; journal kept");
+            return 0;
+        }
+        if (drift && !c->force) {
+            sp_log(SP_LOG_WARN,
+                   "monitor: %u value(s) drifted; journal kept (use --force)",
+                   drift);
+            return 0;
+        }
         sp_restart_device(&GUID_DEVCLASS_MONITOR, NULL, 3000);
-        if (!drift) sp_journal_remove(JV_MONITOR);
+        sp_journal_remove(JV_MONITOR);
         sp_log(SP_LOG_OK, "monitor: restored %d value(s), drift=%u", n, drift);
         return 1;
     }
