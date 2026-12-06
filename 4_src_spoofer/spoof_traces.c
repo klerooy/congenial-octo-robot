@@ -177,6 +177,7 @@ static const char* g_trace_patterns[] = {
 static const char* g_residual_patterns[] = {
     "*.db", "*.sqlite", "*.sqlite3",
     ".installation", "*.installation",
+    "devtodev*", "dtd*",
     "deviceid*", "device_id*"
 };
 
@@ -188,6 +189,31 @@ static int clean_game_root(const char* root, int verbose) {
     for (i = 0; i < sizeof products / sizeof products[0]; ++i) {
         char dir[MAX_PATH * 2];
         _snprintf_s(dir, sizeof dir, _TRUNCATE, "%s\\Kefir\\%s", root, products[i]);
+        if (!sp_exists(dir)) continue;
+        {
+            int n = clean_dir_patterns(dir, g_trace_patterns,
+                                       sizeof g_trace_patterns /
+                                       sizeof g_trace_patterns[0], verbose);
+            if (n) sp_log(SP_LOG_OK, "traces: %d item(s) removed from %s", n, dir);
+            total += n;
+        }
+    }
+    return total;
+}
+
+/* Unity's LocalLow folder holds analytics and crash caches, not player
+ * progress (that lives in the Kefir settings/player_prefs .dat files, which
+ * are deliberately left alone).  Only trace-pattern files are removed. */
+static int clean_unity_root(const char* root, int verbose) {
+    static const char* dirs[] = {
+        "Unity\\Kefir_ROB RUN", "Unity\\Kefir_RobRun"
+    };
+    unsigned i;
+    int total = 0;
+
+    for (i = 0; i < sizeof dirs / sizeof dirs[0]; ++i) {
+        char dir[MAX_PATH * 2];
+        _snprintf_s(dir, sizeof dir, _TRUNCATE, "%s\\%s", root, dirs[i]);
         if (!sp_exists(dir)) continue;
         {
             int n = clean_dir_patterns(dir, g_trace_patterns,
@@ -221,14 +247,25 @@ int sp_traces_apply(SP_CTX* c, int restore) {
         sp_log(SP_LOG_INFO, "traces: would clean %s", dir);
         _snprintf_s(dir, sizeof dir, _TRUNCATE, "%s\\Kefir\\RobRun", locallow);
         sp_log(SP_LOG_INFO, "traces: would clean %s", dir);
-        sp_log(SP_LOG_INFO,
-               "traces: would clean EOS/Sentry/Unity caches and HKCU PlayerPrefs");
+        _snprintf_s(dir, sizeof dir, _TRUNCATE,
+                    "%s\\Unity\\Kefir_ROB RUN", locallow);
+        sp_log(SP_LOG_INFO, "traces: would clean %s (analytics only)", dir);
+        if (c->vectors & VEC_GAMEIDS)
+            sp_log(SP_LOG_INFO,
+                   "traces: would clean EOS/Sentry/Unity caches and DevToDev "
+                   "files; HKCU identity values are rotated, not deleted");
+        else
+            sp_log(SP_LOG_INFO,
+                   "traces: would clean EOS/Sentry/Unity caches, DevToDev files "
+                   "and HKCU PlayerPrefs");
         return 1;
     }
 
-    /* 1. Game analytics, crash caches, device id files and logs. */
+    /* 1. Game analytics, crash caches, device id files and logs.  The
+     * settings/*.dat and player_prefs/*.dat progress files are not matched. */
     total += clean_game_root(locallow, c->verbose);
     total += clean_game_root(localapp, c->verbose);
+    total += clean_unity_root(locallow, c->verbose);
 
     /* 2. EOS SDK local storage and the Epic launcher cache. */
     {
@@ -277,8 +314,12 @@ int sp_traces_apply(SP_CTX* c, int restore) {
         }
     }
 
-    /* 6. Unity PlayerPrefs and graphics quality under HKCU. */
-    {
+    /* 6. Unity PlayerPrefs and graphics quality under HKCU.  When the gameids
+     * vector is selected it rotates the identity values in the Kefir key and
+     * keeps the player's settings, so deleting the tree here would undo that
+     * and reset every graphics/input preference as a side effect.  Use
+     * --no-gameids when the whole key really is wanted gone. */
+    if (!(c->vectors & VEC_GAMEIDS)) {
         static const char* keys[] = {
             "Software\\Kefir\\Rob Run", "Software\\Kefir\\RobRun",
             "Software\\Unity\\UnityGraphicsQuality"
@@ -327,6 +368,20 @@ int sp_traces_verify(SP_CTX* c) {
                                                sizeof g_residual_patterns /
                                                sizeof g_residual_patterns[0]);
             }
+        }
+    }
+    {
+        static const char* unity_dirs[] = {
+            "Unity\\Kefir_ROB RUN", "Unity\\Kefir_RobRun"
+        };
+        unsigned i;
+        for (i = 0; i < sizeof unity_dirs / sizeof unity_dirs[0]; ++i) {
+            char dir[MAX_PATH * 2];
+            _snprintf_s(dir, sizeof dir, _TRUNCATE, "%s\\%s",
+                        locallow, unity_dirs[i]);
+            residual += count_dir_patterns(dir, g_residual_patterns,
+                                           sizeof g_residual_patterns /
+                                           sizeof g_residual_patterns[0]);
         }
     }
     if (hkcu_tree_exists("Software\\Kefir\\Rob Run") ||

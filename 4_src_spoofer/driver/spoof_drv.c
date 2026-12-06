@@ -25,8 +25,14 @@ typedef long               ntstatus;
 #define STATUS_UNSUCCESSFUL           ((ntstatus)0xC0000001)
 #define STATUS_INVALID_PARAMETER      ((ntstatus)0xC000000D)
 #define STATUS_ACCESS_DENIED          ((ntstatus)0xC0000022)
+#define STATUS_OBJECT_TYPE_MISMATCH   ((ntstatus)0xC0000024)
+#define STATUS_INVALID_DEVICE_REQUEST ((ntstatus)0xC0000010)
+#define STATUS_DELETE_PENDING         ((ntstatus)0xC0000056)
 #define STATUS_NOT_FOUND              ((ntstatus)0xC0000225)
+#define STATUS_OBJECT_NAME_NOT_FOUND  ((ntstatus)0xC0000034)
+#define STATUS_PROCEDURE_NOT_FOUND    ((ntstatus)0xC000007A)
 #define STATUS_INSUFFICIENT_RESOURCES ((ntstatus)0xC000009A)
+#define STATUS_DEVICE_BUSY            ((ntstatus)0xC00000A1)
 
 #define POOL_NX 0x200u
 #define SECTION_VIEW_SIZE 0x40000u
@@ -35,17 +41,19 @@ typedef long               ntstatus;
 ntstatus DriverEntry(void* driverObject, void* registryPath);
 void* volatile _sp_reloc_anchor = (void*)&DriverEntry;
 
+/* ntoskrnl exports this.  Calling it on our DRIVER_OBJECT makes the object
+ * temporary and (via ObpDeleteNameCheck) unlinks the \Driver\<name> entry from
+ * the object directory, so an anti-cheat enumerating that directory no longer
+ * sees our service name even while the image is resident. */
+void ObMakeTemporaryObject(void* object);
+
 u64 __rdtsc(void);
 #pragma intrinsic(__rdtsc)
 void _ReadWriteBarrier(void);
 #pragma intrinsic(_ReadWriteBarrier)
 
-static u32 g_tag;
-static u32 make_tag(void) {
-    u64 t = __rdtsc();
-    u32 v = (u32)(t ^ (t >> 32)) ^ 0x51ED270Bu;
-    return v ? v : 1u;
-}
+/* No per-load pool tag: the SMBIOS patch list is a static image buffer.  See
+ * the note above g_patch_buf. */
 
 #define WIRE_KEY       0x5A5A5A6Bu
 #define REQ_ENC        (0x32505253u ^ WIRE_KEY)
@@ -63,6 +71,7 @@ static u32 rep_magic(void) { return REP_ENC ^ WIRE_KEY; }
 #define OP_DISK   0x02u
 #define OP_TPM    0x03u
 #define OP_STAT   0x04u
+#define OP_UNLOAD 0x05u
 #define OP_STOP   0xFEu
 
 /* Reported in REP.reserved on PING.  Defined once in the shared header so the
@@ -81,6 +90,11 @@ static u32 rep_magic(void) { return REP_ENC ^ WIRE_KEY; }
 #define ST_TPM_OK      0x80u
 #define ST_TPM_NODRV   0x81u
 #define ST_TPM_NOADM   0x82u
+#define ST_UNLOAD_OK   0x90u
+#define ST_UNLOAD_NODRV 0x91u
+#define ST_UNLOAD_FAIL 0x92u
+#define ST_UNLOAD_STUCK 0x93u
+#define ST_UNLOAD_BUSY 0x94u
 #define ST_BAD         0x52u
 
 #define IOCTL_STORAGE_QUERY_PROPERTY 0x002D1400u
@@ -126,8 +140,15 @@ typedef struct { LIST_LINKS List; WORKER_ROUTINE WorkerRoutine; void* Parameter;
 #define IOS_CONTROL  0x03
 #define IOS_SIZE     0x48
 #define DEV_DRVOBJ   0x08
+#define DEV_REFCNT   0x04
+#define DEV_ATTACHED 0x18
+#define DRV_FLAGS    0x10
+#define DRV_START    0x18
+#define DRV_SIZE     0x20
 #define DRV_MAJOR    0x70
 #define DRV_UNLOAD   0x68
+#define DRV_LEGACY   0x00000001u  /* DRVO_LEGACY_DRIVER  */
+#define DRV_UNLOADING 0x00000002u /* DRVO_UNLOAD_INVOKED */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -176,17 +197,41 @@ typedef struct {
 } TPM_HDR;
 #pragma pack(pop)
 
+/* The SMBIOS patch list must not be a tagged pool allocation.  EAC's kernel
+ * module audits SystemBigPoolInformation against the 46 Windows subsystem tags
+ * and flags large allocations whose tag it does not recognise; a random
+ * per-load tag is exactly that signature.  A static buffer lives in the image
+ * (non-paged .data, since this driver has no PAGE section) and never appears in
+ * the BigPool table. */
+#define SMB_MAX_PATCH 192
+static PATCH g_patch_buf[SMB_MAX_PATCH];
+
 /* ---- imports ----------------------------------------------------------- */
 __declspec(dllimport) ntstatus PsLookupProcessByProcessId(void* pid, void** out);
 __declspec(dllimport) void*    PsReferencePrimaryToken(void* process);
 __declspec(dllimport) void     PsDereferencePrimaryToken(void* token);
 __declspec(dllimport) u8       SeTokenIsAdmin(void* token);
 __declspec(dllimport) void     ObfDereferenceObject(void* obj);
-__declspec(dllimport) void*    ExAllocatePoolWithTag(u32 pool, u64 size, u32 tag);
-__declspec(dllimport) void     ExFreePoolWithTag(void* p, u32 tag);
+__declspec(dllimport) void     ObfReferenceObject(void* obj);
 __declspec(dllimport) void     ExFreePool(void* p);
 __declspec(dllimport) ntstatus IoGetDeviceObjectPointer(USTR* name, u32 access,
                                                         void** file, void** dev);
+__declspec(dllimport) void     IoDeleteDevice(void* dev);
+__declspec(dllimport) ntstatus IoDeleteSymbolicLink(USTR* link);
+/* Undocumented eight-argument form:
+ *   (name, attributes, ACCESS_STATE*, desired_access, OBJECT_TYPE*,
+ *    KPROCESSOR_MODE, parse_context, PVOID* object)
+ * The disassembly of the export confirms byte-wise mode in stack slot 6. */
+__declspec(dllimport) ntstatus ObReferenceObjectByName(USTR* name, u32 attrs,
+                                                        void* access_state,
+                                                        u32 desired_access,
+                                                        void* type, u8 mode,
+                                                        void* parse, void** out);
+__declspec(dllimport) void*    ObGetObjectType(void* obj);
+__declspec(dllimport) ntstatus ObReferenceObjectByPointer(void* obj, u32 access,
+                                                           void* type, u8 mode);
+__declspec(dllimport) ntstatus ZwUnloadDriver(USTR* path);
+__declspec(dllimport) void*    MmGetSystemRoutineAddress(USTR* name);
 __declspec(dllimport) void*    IoGetAttachedDeviceReference(void* dev);
 __declspec(dllimport) void*    RtlPcToFileHeader(void* pc, void** base);
 __declspec(dllimport) u64      RtlCompareMemory(const void* a, const void* b, u64 n);
@@ -224,6 +269,11 @@ static __declspec(align(16)) u8 g_timer[0x100];
 static __declspec(align(16)) u8 g_dpc[0x100];
 static volatile long g_in_work;
 static volatile long g_queued;
+
+/* Set in DriverEntry; hide_self() runs from the first worker tick, after the
+ * loader has finished the post-DriverEntry bookkeeping. */
+static void*    g_driver_obj;
+static volatile long g_hidden;
 
 static void zero(void* p, u32 n) { u8* b = (u8*)p; while (n--) *b++ = 0; }
 static void copy(void* d, const void* s, u32 n) {
@@ -594,10 +644,21 @@ static ntstatus do_smbios(const SMB_HDR* h, const PATCH* p, REP* r) {
 }
 
 /* ---- disk hook --------------------------------------------------------- */
-static void*    g_disk_file;
-static void*    g_disk_dev;
-static void*    g_disk_top;      /* top-of-stack reference, when we hold one  */
-static void*    g_disk_orig;
+/* One entry per driver object we hooked.  A machine with several physical
+ * disks can put each one behind a different filter driver, so a single slot
+ * would leave every disk but Harddisk0 with the real serial.  The dispatch is
+ * installed on the driver object; the matching original is recovered from the
+ * device object the I/O manager hands to the dispatch. */
+#define DISK_MAX_HOOKS 8
+typedef struct {
+    void* file;     /* reference from IoGetDeviceObjectPointer            */
+    void* dev;      /* named disk device (\Device\Harddisk N \DR0)        */
+    void* top;      /* top-of-stack reference, when it differs from dev   */
+    void* drv;      /* driver object carrying the hook                    */
+    void* orig;     /* original IRP_MJ_DEVICE_CONTROL                     */
+} DISK_HOOK;
+static DISK_HOOK g_dhooks[DISK_MAX_HOOKS];
+static u32      g_dhook_count;
 static volatile long g_disk_hooked;
 static volatile long g_disk_armed;
 static u64      g_disk_hits;
@@ -615,6 +676,19 @@ static ntstatus disk_control(void* dev, void* irp);
 static ntstatus disk_done(void* dev, void* irp, void* ctx);
 static void     patch_buf(u8* buf, u32 win);
 static void     unhook_disk(void);
+
+/* Original dispatch for the driver object that owns dev.  The hook is only
+ * installed on driver objects recorded here, so a miss means the packet came
+ * from a driver we never touched and must not be rewritten. */
+static void* disk_orig_for(void* dev) {
+    void* drv;
+    u32 i;
+    if (!dev) return 0;
+    drv = *(void**)((u8*)dev + DEV_DRVOBJ);
+    for (i = 0; i < g_dhook_count; ++i)
+        if (g_dhooks[i].drv == drv) return g_dhooks[i].orig;
+    return 0;
+}
 
 /* First query reply captured after arming, copied into the shared channel on
  * OP_STAT for the host-side 'dump' action.  Called from the completion routine
@@ -660,40 +734,83 @@ static void capture_dump(const u8* src, u32 hint, u32 prop, ntstatus st) {
     if (prop == 0) g_dump_sticky = 1;
 }
 
-static int install_disk_hook(void) {
-    USTR name;
-    static const wchar devname[] = L"\\Device\\Harddisk0\\DR0";
+/* Open \Device\Harddisk<N>\DR0, resolve the top of its attachment chain and
+ * hook that driver object once.  A driver object shared by several disks is
+ * recorded a single time, so the second disk just reuses the hook. */
+static int install_one_disk(u32 index) {
+    wchar name[64];
+    USTR us;
+    void* file = 0;
     void* dev = 0;
     void* top = 0;
     void* drv;
     void** slots;
+    u32 p = 0, i;
     ntstatus st;
-    if (g_disk_hooked) return 1;
-    name.Length = (u16)(wlen(devname) * 2);
-    name.MaximumLength = name.Length;
-    name.Buffer = (wchar*)devname;
-    st = IoGetDeviceObjectPointer(&name, 0x80, &g_disk_file, &dev);
-    if (!NT_SUCCESS(st) || !dev) { g_disk_file = 0; return 0; }
+    char num[4];
+    int n = 0;
+    u32 s = index;
+
+    put_ascii(name, &p, "\\Device\\Harddisk");
+    do { num[n++] = (char)('0' + (s % 10)); s /= 10; } while (s);
+    while (n) name[p++] = (wchar)num[--n];
+    put_ascii(name, &p, "\\DR0");
+    name[p] = 0;
+
+    us.Length = (u16)(wlen(name) * 2);
+    us.MaximumLength = us.Length;
+    us.Buffer = name;
+    st = IoGetDeviceObjectPointer(&us, 0x80, &file, &dev);
+    if (!NT_SUCCESS(st) || !dev) {
+        if (file) ObfDereferenceObject(file);
+        return 0;
+    }
     /* The I/O manager delivers the IRP for \\.\PhysicalDriveN to the topmost
      * device in the attachment chain.  partmgr and vendor filter drivers
      * attach above disk.sys's FDO, so hooking the named object's driver
      * (disk.sys) never sees a single query.  Resolve the top of the chain and
      * hook that driver object instead. */
     top = IoGetAttachedDeviceReference(dev);
-    if (top && top != dev) {
-        g_disk_top = top;
-    } else {
-        if (top) ObfDereferenceObject(top);
-        top = dev;
-        g_disk_top = 0;
-    }
+    if (!top) top = dev;
     drv = *(void**)((u8*)top + DEV_DRVOBJ);
-    if (!drv) { unhook_disk(); return 0; }
+    if (!drv) {
+        if (top != dev) ObfDereferenceObject(top);
+        ObfDereferenceObject(file);
+        return 0;
+    }
+    for (i = 0; i < g_dhook_count; ++i) {
+        if (g_dhooks[i].drv == drv) {           /* already hooked            */
+            if (top != dev) ObfDereferenceObject(top);
+            ObfDereferenceObject(file);
+            return 1;
+        }
+    }
     slots = (void**)((u8*)drv + DRV_MAJOR);
-    g_disk_orig = slots[IRP_MJ_DEVICE_CONTROL];
-    if (!g_disk_orig) { unhook_disk(); return 0; }
-    g_disk_dev = top;
+    if (slots[IRP_MJ_DEVICE_CONTROL] == (void*)disk_control) {
+        if (top != dev) ObfDereferenceObject(top);
+        ObfDereferenceObject(file);
+        return 1;
+    }
+    if (!slots[IRP_MJ_DEVICE_CONTROL] || g_dhook_count >= DISK_MAX_HOOKS) {
+        if (top != dev) ObfDereferenceObject(top);
+        ObfDereferenceObject(file);
+        return 0;
+    }
+    g_dhooks[g_dhook_count].file = file;
+    g_dhooks[g_dhook_count].dev = dev;
+    g_dhooks[g_dhook_count].top = (top != dev) ? top : 0;
+    g_dhooks[g_dhook_count].drv = drv;
+    g_dhooks[g_dhook_count].orig = slots[IRP_MJ_DEVICE_CONTROL];
+    ++g_dhook_count;
     slots[IRP_MJ_DEVICE_CONTROL] = (void*)disk_control;
+    return 1;
+}
+
+static int install_disk_hook(void) {
+    u32 i, ok = 0;
+    if (g_disk_hooked) return 1;
+    for (i = 0; i < 16; ++i) ok += (u32)install_one_disk(i);
+    if (!ok) return 0;
     g_disk_hooked = 1;
     return 1;
 }
@@ -717,7 +834,7 @@ static int install_disk_hook(void) {
  * be freed at that point, so it must not be dereferenced again. */
 static ntstatus disk_control(void* dev, void* irp) {
     u8* cur = *(u8**)((u8*)irp + IRP_CURSTK);
-    void* orig = g_disk_orig;
+    void* orig = disk_orig_for(dev);
     u8* out = 0;                /* caller's output buffer, saved up front  */
     u32 outlen = 0;
     u32 prop = 0xFFFFFFFFu;
@@ -875,25 +992,24 @@ static ntstatus disk_done(void* dev, void* irp, void* ctx) {
 }
 
 static void unhook_disk(void) {
+    u32 i;
     g_disk_armed = 0;
     g_rule_count = 0;
-    if (g_disk_hooked && g_disk_dev) {
-        void* drv = *(void**)((u8*)g_disk_dev + DEV_DRVOBJ);
+    for (i = 0; i < g_dhook_count; ++i) {
+        void* drv = g_dhooks[i].drv;
         if (drv) {
             void** slot = &((void**)((u8*)drv + DRV_MAJOR))[IRP_MJ_DEVICE_CONTROL];
             /* Only put the real dispatch back if our hook is still the one
              * installed.  A newer driver instance may have chained over us;
              * restoring in that case would delete its hook and leave the
              * stale layer underneath. */
-            if (*slot == (void*)disk_control) *slot = g_disk_orig;
+            if (*slot == (void*)disk_control) *slot = g_dhooks[i].orig;
         }
+        if (g_dhooks[i].file) ObfDereferenceObject(g_dhooks[i].file);
+        if (g_dhooks[i].top) ObfDereferenceObject(g_dhooks[i].top);
     }
-    if (g_disk_file) ObfDereferenceObject(g_disk_file);
-    if (g_disk_top) ObfDereferenceObject(g_disk_top);
-    g_disk_file = 0;
-    g_disk_dev = 0;
-    g_disk_top = 0;
-    g_disk_orig = 0;
+    zero(g_dhooks, sizeof g_dhooks);
+    g_dhook_count = 0;
     g_disk_hooked = 0;
 }
 
@@ -905,7 +1021,9 @@ static void unhook_disk(void) {
  *   0x17A TPM2_GetCapability - the TPML_TAGGED_TPM_PROPERTY list, so the
  *          manufacturer, vendor strings and firmware versions differ;
  *   0x173 TPM2_ReadPublic    - the endorsement key's public area, plus the
- *          Name/qualifiedName that are a hash of it.
+ *          Name/qualifiedName that are a hash of it;
+ *   0x14E TPM2_NV_Read       - the EK certificate indices, answered as
+ *          TPM_RC_HANDLE so no genuine cert contradicts the fake EK.
  *
  * Only the persistent EK handles are touched, so EAC's own loaded keys and the
  * platform quote key keep working. */
@@ -1164,6 +1282,20 @@ static u32 tpm_patch(const TPM_HDR* t, u32 cmd, u32 handle, u32 cap, u8* buf, u3
     if (cmd == 0x0000017Au && (t->flags & 1) && cap == 0x00000006u)
         return patch_caps(t, base, avail);
     if (cmd == 0x00000173u && (t->flags & 2)) return patch_public(t, handle, base, avail);
+    /* TPM2_NV_Read of an endorsement-key certificate (RSA 0x01C00002, ECC
+     * 0x01C0000A).  After ReadPublic is rewritten, letting the real vendor
+     * certificate through would let a verifier compare its public key against
+     * the fake EK and see an integrity violation.  A TPM with no EK
+     * certificate provisioned is a legitimate state, so answer with
+     * TPM_RC_HANDLE and a 10-byte error response instead of the certificate;
+     * the verifier then has no contradictory artifact to compare. */
+    if (cmd == 0x0000014Eu && (t->flags & 4) &&
+        (handle == 0x01C00002u || handle == 0x01C0000Au)) {
+        u8* r = buf + k;
+        put_be32(r + 2, 10);        /* responseSize: header + rc only */
+        put_be32(r + 6, 0x0000018Bu); /* TPM_RC_HANDLE                 */
+        return 1;
+    }
     return 0;
 }
 
@@ -1216,6 +1348,8 @@ static ntstatus tpm_control(void* dev, void* irp) {
                 u32 handle = 0, cap = 0;
                 if (cmd == 0x00000173u && off + 14 <= inlen)
                     handle = be32(buf + off + 10);
+                if (cmd == 0x0000014Eu && off + 14 <= inlen)
+                    handle = be32(buf + off + 10);
                 if (cmd == 0x0000017Au && off + 14 <= inlen)
                     cap = be32(buf + off + 10);
                 ctx = tctx_claim();
@@ -1253,6 +1387,286 @@ static void write_reply(const REP* r) {
     for (i = 4; i < sizeof *r; ++i) rep[i] = ((const u8*)r)[i];
     _ReadWriteBarrier();
     *(volatile u32*)rep = r->magic;
+}
+
+/* ---- borrowed-driver retirement --------------------------------------- */
+/* signeddrv.sys is a wrapper: its DriverEntry tail-calls IoCreateDriver(NULL,
+ * ...), so the DRIVER_OBJECT that NtLoadDriver created has no DriverUnload and
+ * NtUnloadDriver leaves the image mapped until the next boot.  The object that
+ * owns the device (and the unload routine) is the one IoCreateDriver made.
+ * Reach it through \Device\WinNotify, hand the service object the same unload
+ * routine and device pointer, and let the I/O manager unload normally. */
+
+static void noop_unload(void* driverObject) { (void)driverObject; }
+
+static void* io_driver_type(void) {
+    static void* cached;
+    USTR n;
+    wchar s[] = L"IoDriverObjectType";
+    if (cached) return cached;
+    n.Length = (u16)(wlen(s) * 2);
+    n.MaximumLength = n.Length;
+    n.Buffer = s;
+    {
+        void* p = MmGetSystemRoutineAddress(&n);
+        if (p) cached = *(void**)p;
+    }
+    return cached;
+}
+
+/* The OBJECT_TYPE for driver objects.  IoDriverObjectType is a data export
+ * and MmGetSystemRoutineAddress is only documented for routines, so the
+ * pointer it yields is not trusted as the primary source: our own
+ * DRIVER_OBJECT header carries the same type object and ObGetObjectType reads
+ * it straight from the header the object manager checks against.  The data
+ * export stays as a last resort. */
+static void* driver_type(void) {
+    void* t = g_driver_obj ? ObGetObjectType(g_driver_obj) : 0;
+    return t ? t : io_driver_type();
+}
+
+static void reg_service_name(wchar* dst, const char* name, USTR* us) {
+    u32 p = 0;
+    put_ascii(dst, &p, "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\");
+    put_ascii(dst, &p, name);
+    dst[p] = 0;
+    us->Length = (u16)(p * 2);
+    us->MaximumLength = us->Length;
+    us->Buffer = dst;
+}
+
+/* NtUnloadDriver returns success without unloading when the device still has
+ * open handles or an attached filter.  Confirm that the \Driver\<name> entry
+ * is gone; if it survives the grace period the vehicle is still resident. */
+static ntstatus unload_verify(USTR* dn, void* type) {
+    u32 i;
+    for (i = 0; i < 10; ++i) {
+        void* still = 0;
+        ntstatus st = ObReferenceObjectByName(dn, 0x40 /* OBJ_CASE_INSENSITIVE */,
+                                              0, 0, type, 0 /* KernelMode */,
+                                              0, &still);
+        if (!NT_SUCCESS(st)) {
+            /* Only a missing name proves the object is gone.  Any other
+             * failure (notably a type mismatch) means something still sits at
+             * \Driver\<name>; report it instead of claiming success. */
+            if (st == STATUS_OBJECT_NAME_NOT_FOUND) return STATUS_SUCCESS;
+            return st;
+        }
+        ObfDereferenceObject(still);
+        sleep_ms(20);
+    }
+    return STATUS_UNSUCCESSFUL;
+}
+
+static ntstatus unload_vehicle(u64 a, u64 b, u64* pprimary, u64* pcreated,
+                               u64* pdev, u64* proutine) {
+    char name[17];
+    u8 raw[16];
+    wchar dname[64], rname[192];
+    USTR dn, rn;
+    void *primary = 0, *dev = 0, *created = 0, *unload = 0, *file = 0;
+    void* dref = 0;
+    void* type;
+    ntstatus st;
+    u32 i;
+    int busy = 0;
+
+    if (pprimary) *pprimary = 0;
+    if (pcreated) *pcreated = 0;
+    if (pdev) *pdev = 0;
+    if (proutine) *proutine = 0;
+
+    copy(raw, &a, 8);
+    copy(raw + 8, &b, 8);
+    for (i = 0; i < 16 && raw[i]; ++i) name[i] = (char)raw[i];
+    name[i] = 0;
+    if (!i) return STATUS_INVALID_PARAMETER;
+
+    {
+        u32 p = 0;
+        put_ascii(dname, &p, "\\Driver\\");
+        put_ascii(dname, &p, name);
+        dname[p] = 0;
+        dn.Length = (u16)(p * 2);
+        dn.MaximumLength = dn.Length;
+        dn.Buffer = dname;
+    }
+
+    type = driver_type();
+    if (!type) return STATUS_PROCEDURE_NOT_FOUND;
+    st = ObReferenceObjectByName(&dn, 0x40 /* OBJ_CASE_INSENSITIVE */, 0, 0,
+                                 type, 0 /* KernelMode */, 0, &primary);
+    if (!NT_SUCCESS(st) || !primary)
+        return NT_SUCCESS(st) ? STATUS_OBJECT_NAME_NOT_FOUND : st;
+    if (pprimary) *pprimary = (u64)primary;
+
+    unload = *(void**)((u8*)primary + DRV_UNLOAD);
+    if (unload) {
+        /* A normal driver object: the I/O manager already knows how to stop
+         * it, no surgery needed.  DRVO_LEGACY_DRIVER is set because
+         * NtUnloadDriver only unloads legacy drivers; a driver that created no
+         * device on this object loses the flag at load time. */
+        ntstatus ust;
+        if (proutine) *proutine = (u64)unload;
+        *(u32*)((u8*)primary + DRV_FLAGS) |= DRV_LEGACY;
+        reg_service_name(rname, name, &rn);
+        ust = ZwUnloadDriver(&rn);
+        ObfDereferenceObject(primary);
+        if (!NT_SUCCESS(ust)) return ust;
+        return unload_verify(&dn, type);
+    }
+
+    /* IoCreateDriver wrapper.  The real object owns the vehicle's device and
+     * its unload routine deletes the symbolic link and the device.  Open the
+     * device through the I/O manager: IoGetDeviceObjectPointer hands back the
+     * DEVICE_OBJECT itself, so the object type is the one in its header and no
+     * name lookup with a separately resolved OBJECT_TYPE pointer is involved.
+     * (The earlier data-export lookup is what returned STATUS_OBJECT_TYPE_
+     * MISMATCH and left the vehicle resident.)  The returned file object holds
+     * a reference on the device, so it is dropped before the unload. */
+    {
+        wchar devn[] = L"\\Device\\WinNotify";
+        wchar linkn[] = L"\\??\\WinNotify";
+        USTR un;
+        un.Length = (u16)(wlen(devn) * 2);
+        un.MaximumLength = un.Length;
+        un.Buffer = devn;
+        st = IoGetDeviceObjectPointer(&un, 0x80 /* FILE_READ_ATTRIBUTES */,
+                                      &file, &dev);
+        if (!NT_SUCCESS(st) || !dev) {
+            /* The symbolic link is what user mode opens as \\.\WinNotify, so
+             * it also reaches the device if the \Device name changed. */
+            un.Length = (u16)(wlen(linkn) * 2);
+            un.MaximumLength = un.Length;
+            un.Buffer = linkn;
+            st = IoGetDeviceObjectPointer(&un, 0x80 /* FILE_READ_ATTRIBUTES */,
+                                          &file, &dev);
+        }
+        if (!NT_SUCCESS(st) || !dev) {
+            ObfDereferenceObject(primary);
+            return NT_SUCCESS(st) ? STATUS_OBJECT_NAME_NOT_FOUND : st;
+        }
+    }
+    created = *(void**)((u8*)dev + DEV_DRVOBJ);
+    if (pcreated) *pcreated = (u64)created;
+    if (pdev) *pdev = (u64)dev;
+    /* Pin the device object while the file object is dropped.  This raises the
+     * object header's pointer count, not DEVICE_OBJECT.ReferenceCount, so the
+     * I/O manager's busy precheck still sees an idle device. */
+    (void)ObReferenceObjectByPointer(dev, 0, ObGetObjectType(dev), 0);
+    dref = dev;
+    /* The object that owns the device has to be a DRIVER_OBJECT itself before
+     * its DriverUnload field can be read. */
+    if (created && created != primary && ObGetObjectType(created) != type) {
+        ObfDereferenceObject(file);
+        ObfDereferenceObject(primary);
+        ObfDereferenceObject(dref);
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    if (created && created != primary)
+        unload = *(void**)((u8*)created + DRV_UNLOAD);
+    if (unload) {
+        u64 base = *(u64*)((u8*)primary + DRV_START);
+        u32 size = *(u32*)((u8*)primary + DRV_SIZE);
+        if (!base || !size || (u64)unload < base || (u64)unload >= base + size)
+            unload = 0;
+    }
+    if (proutine) *proutine = (u64)unload;
+    /* Drop the open before the busy check: IopUnloadDriver refuses to unload a
+     * device whose ReferenceCount is non-zero, and our own file object would
+     * keep it non-zero. */
+    if (file) {
+        ObfDereferenceObject(file);
+        file = 0;
+    }
+    if (!unload) {
+        /* No credible unload routine: remove the device and link here and use
+         * a local no-op for the I/O manager's stop step. */
+        wchar ln[] = L"\\DosDevices\\WinNotify";
+        USTR lu;
+        lu.Length = (u16)(wlen(ln) * 2);
+        lu.MaximumLength = lu.Length;
+        lu.Buffer = ln;
+        (void)IoDeleteSymbolicLink(&lu);
+        if (dev) {
+            IoDeleteDevice(dev);
+            dev = 0;
+        }
+        unload = (void*)&noop_unload;
+    }
+    /* NtUnloadDriver returns success and does nothing when the device is
+     * still referenced (open handle or attached filter).  The loader closes
+     * its own handle before this request; if the count is still non-zero,
+     * asking the I/O manager can only succeed without unloading, so report
+     * that state distinctly instead. */
+    busy = dev && ((*(u32*)((u8*)dev + DEV_REFCNT) != 0) ||
+                   (*(void**)((u8*)dev + DEV_ATTACHED) != 0));
+    if (busy) {
+        ObfDereferenceObject(primary);
+        ObfDereferenceObject(dref);
+        return STATUS_DEVICE_BUSY;
+    }
+    /* The unload routine deletes DRIVER_OBJECT.DeviceObject.  IoDeleteDevice
+     * unlinks the device from the list of DEVICE_OBJECT.DriverObject (the
+     * object IoCreateDriver built), so point that at the service object first:
+     * otherwise the service object keeps a dangling device pointer when
+     * IopDeleteDriver runs after the unload. */
+    *(u32*)((u8*)primary + DRV_FLAGS) |= DRV_LEGACY;
+    *(void**)((u8*)primary + DEV_DRVOBJ) = dev;
+    *(void**)((u8*)primary + DRV_UNLOAD) = unload;
+    if (dev) {
+        void* olddrv = *(void**)((u8*)dev + DEV_DRVOBJ);
+        /* IoCreateDevice gives the device a reference on the driver object it
+         * points at.  Repointing the device at primary transfers that
+         * reference: primary must gain one and the previous owner (created)
+         * must lose one.  Without the transfer IopDeleteDevice later drops
+         * DeviceObject->DriverObject once too often and bugchecks 0x18. */
+        if (created && created != primary)
+            *(void**)((u8*)created + DEV_DRVOBJ) = 0;
+        if (olddrv != primary) {
+            ObfReferenceObject(primary);
+            *(void**)((u8*)dev + DEV_DRVOBJ) = primary;
+            if (olddrv) ObfDereferenceObject(olddrv);
+        }
+        /* The file-object reference is gone; only the header pin (dref) keeps
+         * the device alive, and that pin is not DEVICE_OBJECT.ReferenceCount,
+         * so the I/O manager's busy precheck still sees an idle device. */
+    }
+    reg_service_name(rname, name, &rn);
+    st = ZwUnloadDriver(&rn);
+    if (NT_SUCCESS(st)) {
+        /* Success is ambiguous: IopUnloadDriver returns it without doing
+         * anything when the device is still referenced.  Confirm the name is
+         * gone before calling the image retired. */
+        ntstatus vst = unload_verify(&dn, type);
+        ObfDereferenceObject(primary);
+        ObfDereferenceObject(dref);
+        if (NT_SUCCESS(vst)) return STATUS_SUCCESS;
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    /* The call was rejected before it touched the object (legacy flag,
+     * registry/service lookup, or a previous partial unload).  Finish the job
+     * the way IopUnloadDriver would: run the real unload routine, make the
+     * object temporary and drop both references.  Driver-object deletion runs
+     * IopDeleteDriver, which calls MmUnloadSystemImage for DriverSection. */
+    if (!(*(u32*)((u8*)primary + DRV_FLAGS) & DRV_UNLOADING)) {
+        if (unload != (void*)&noop_unload)
+            ((void (*)(void*))unload)(primary);
+    }
+    /* The device belongs to the created object's list; IoDeleteDevice updated
+     * that list, not this borrowed pointer.  Clear it so driver-object deletion
+     * does not walk a freed device. */
+    *(void**)((u8*)primary + DEV_DRVOBJ) = 0;
+    ObMakeTemporaryObject(primary);
+    /* IopUnloadDriver drops two references here: the one it took by name and
+     * the one the load left on the object.  We hold the first; the second is
+     * the load's.  Releasing both is what deletes the object and unmaps the
+     * image. */
+    ObfDereferenceObject(primary);
+    ObfDereferenceObject(primary);
+    ObfDereferenceObject(dref);
+    return unload_verify(&dn, type);
 }
 
 /* ---- worker ------------------------------------------------------------ */
@@ -1333,20 +1747,19 @@ static int worker_step(void) {
             u32 i;
             for (i = 0; i < sizeof h; ++i) ((u8*)&h)[i] = data[i];
         }
-        if (h.count > 192 || q.a < sizeof h + (u64)h.count * sizeof(PATCH)) {
+        if (h.count > SMB_MAX_PATCH ||
+            q.a < sizeof h + (u64)h.count * sizeof(PATCH)) {
             r.status = STATUS_INVALID_PARAMETER; r.stage = ST_BAD;
             goto reply;
         }
-        p = (PATCH*)ExAllocatePoolWithTag(POOL_NX, (u64)h.count * sizeof(PATCH) + 8, g_tag);
-        if (!p) { r.status = STATUS_INSUFFICIENT_RESOURCES; goto reply; }
-        zero(p, h.count * sizeof(PATCH) + 8);
+        p = g_patch_buf;
+        zero(p, (u64)h.count * sizeof(PATCH));
         {
             u32 i;
             const volatile u8* src = data + sizeof h;
             for (i = 0; i < h.count * sizeof(PATCH); ++i) ((u8*)p)[i] = src[i];
         }
         r.status = do_smbios(&h, p, &r);
-        ExFreePoolWithTag(p, g_tag);
     } else if (q.op == OP_DISK) {
         u8* data = (u8*)ch(OFF_DATA);
         DISK_HDR h;
@@ -1418,7 +1831,8 @@ static int worker_step(void) {
         /* Diagnostics: how much of the disk path the hook actually sees.
          * length = every device control through the hook, physical = the
          * subset carrying IOCTL_STORAGE_QUERY_PROPERTY, blocks = strings
-         * replaced, hits = (pending << 32) | ok, reserved = armed | err << 8.
+         * replaced, hits = (pending << 32) | ok,
+         * reserved = disk_armed | tpm_armed << 1 | err << 8.
          * The captured reply blob is mirrored to the data area for 'dump'. */
         u8* dst = (u8*)ch(OFF_DATA + 0x800u);
         r.stage = ST_DISK_OK;
@@ -1426,7 +1840,8 @@ static int worker_step(void) {
         r.blocks = g_disk_patch;
         r.physical = g_disk_query;
         r.length = (u32)g_disk_calls;
-        r.reserved = (u32)g_disk_armed | ((u32)g_disk_err << 8);
+        r.reserved = (u32)g_disk_armed | ((u32)g_tpm_armed << 1) |
+                     ((u32)g_disk_err << 8);
         r.done = (u32)g_disk_done;
         if (dst) {
             u32 n = g_dump_n;
@@ -1436,6 +1851,32 @@ static int worker_step(void) {
                 u32 i;
                 for (i = 0; i < n; ++i) dst[4 + i] = g_dump[i];
             }
+        }
+    } else if (q.op == OP_UNLOAD) {
+        /* Retire the borrowed vehicle on behalf of user mode.  Signeddrv is an
+         * IoCreateDriver wrapper, so its service object has no DriverUnload and
+         * NtUnloadDriver alone leaves both the image and the staged file
+         * resident.  unload_vehicle() patches the object and invokes the real
+         * unload routine. */
+        u64 primary = 0, created = 0, dev = 0, routine = 0;
+        ntstatus st = unload_vehicle(q.a, q.b, &primary, &created, &dev,
+                                     &routine);
+        r.hits = primary;
+        r.blocks = created;
+        r.physical = dev;
+        r.status = st;
+        if (NT_SUCCESS(st)) {
+            r.stage = ST_UNLOAD_OK;
+        } else if (st == STATUS_OBJECT_NAME_NOT_FOUND) {
+            r.stage = ST_UNLOAD_NODRV;
+        } else if (st == STATUS_DEVICE_BUSY) {
+            r.stage = ST_UNLOAD_BUSY;
+        } else if (st == STATUS_UNSUCCESSFUL) {
+            /* The call returned but \Driver\<name> survived the grace
+             * period: the image is still mapped. */
+            r.stage = ST_UNLOAD_STUCK;
+        } else {
+            r.stage = ST_UNLOAD_FAIL;
         }
     } else if (q.op == OP_STOP) {
         unhook_disk();
@@ -1464,11 +1905,33 @@ static void timer_dpc(void* dpc, void* ctx, void* a1, void* a2) {
     g_queued = 1;
     ExQueueWorkItem(&g_work, 1);
 }
+/* Hide only the object-directory entry.
+ *
+ * The previous implementation also unlinked InLoadOrderLinks from
+ * PsLoadedModuleList, blanked the KLDR name strings, zeroed
+ * DriverObject->DriverStart/DriverSize and zeroed the mapped PE header.  On
+ * Windows 11 26100/26300 PatchGuard validates that list and bugchecks 0x109
+ * with parameter 4 = 0x19 ("loaded module list modification") within seconds,
+ * which is exactly the crash seen after every load.  The module list and the
+ * image are therefore left untouched; ObMakeTemporaryObject only removes the
+ * \Driver\<name> object-directory entry, which is not a PatchGuard-checked
+ * structure, so the image stays resident without tripping KPP.
+ *
+ * The image is still not unloadable (the service key is deleted), which is
+ * intended: it serves until the next boot and then disappears. */
+static void hide_self(void) {
+    void* drv = g_driver_obj;
+    if (g_hidden || !drv) return;
+    g_hidden = 1;
+    ObMakeTemporaryObject(drv);
+}
+
 static void work_routine(void* param) {
     (void)param;
     g_queued = 0;
     if (g_stop) return;
     g_in_work = 1;
+    hide_self();
     if (worker_step()) {
         g_stop = 1;
         channel_close();
@@ -1494,7 +1957,7 @@ static void driver_unload(void* driverObject) {
         pause = -10000LL;
         KeDelayExecutionThread(0, 0, &pause);
     }
-    if (g_disk_hooked && g_disk_dev) {
+    if (g_disk_hooked) {
         unhook_disk();
     }
     if (g_tpm_hooked) {
@@ -1508,9 +1971,10 @@ ntstatus DriverEntry(void* driverObject, void* registryPath) {
     if (_sp_reloc_anchor == 0) return STATUS_UNSUCCESSFUL;
     g_stop = 0; g_in_work = 0; g_queued = 0;
     g_view = 0; g_handle = 0; g_gen = 0; g_last_seq = 0; g_idle = 0;
-    g_tag = make_tag();
+    g_driver_obj = driverObject;
+    g_hidden = 0;
     g_disk_hooked = 0; g_disk_armed = 0; g_rule_count = 0;
-    g_disk_file = 0; g_disk_dev = 0; g_disk_orig = 0; g_disk_hits = 0;
+    g_dhook_count = 0; zero(g_dhooks, sizeof g_dhooks); g_disk_hits = 0;
     zero(g_rules, sizeof g_rules);
     g_tpm_hooked = 0; g_tpm_armed = 0; g_tpm_hits = 0;
     g_tpm_file = 0; g_tpm_dev = 0; g_tpm_orig = 0;

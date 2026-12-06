@@ -1,4 +1,4 @@
-﻿/* spoof_disk.c - disk identity vector, driverless.
+﻿/* spoof_disk.c - disk identity vector (PnP cache + optional kernel hook).
  *
  * User side enumerates physical drives through IOCTL_STORAGE_QUERY_PROPERTY,
  * keeps the exact strings the storage stack returns, and generates same-length
@@ -209,13 +209,80 @@ static int patch_pnp_names(sp_journal* j, const SP_DISK_ID* oldid,
     return (int)hits;
 }
 
+/* Arm or disarm the kernel IOCTL_STORAGE_QUERY_PROPERTY hook.  The wire rule
+ * carries the same-length original and replacement runs; the driver rewrites a
+ * reply only when the original bytes are still present, so the call is
+ * idempotent.  Returns 1 when the channel accepted the request. */
+static int disk_kernel_apply(SP_CTX* c, int enable) {
+    SP_RULE rules[SP_MAX_DISKS];
+    SP_DISK_HDR hdr;
+    SP_REP rep;
+    unsigned i, n = 0;
+
+    if (!sp_driver_ready()) {
+        sp_log(SP_LOG_WARN,
+               "disk: kernel channel not answering - falling back to registry-only");
+        return 0;
+    }
+    memset(&hdr, 0, sizeof hdr);
+    memset(rules, 0, sizeof rules);
+
+    if (enable) {
+        if (!c->disk_scan_ok && !sp_disk_scan(c, c->verbose)) return 0;
+        for (i = 0; i < c->disk.count && n < SP_MAX_DISKS; ++i) {
+            SP_DISK_ID oldid = c->disk.rule[i].oldid;
+            SP_DISK_ID newid = c->disk.rule[i].newid;
+            SP_RULE* r = &rules[n];
+            size_t sl, ml, rl;
+            sl = strlen(oldid.serial); ml = strlen(oldid.model); rl = strlen(oldid.rev);
+            if (sl >= sizeof r->old_serial || ml >= sizeof r->old_model ||
+                rl >= sizeof r->old_rev) {
+                sp_log(SP_LOG_WARN, "disk %u: identity too long for the kernel rule", i);
+                continue;
+            }
+            r->serial_len = (uint32_t)sl;
+            r->model_len  = (uint32_t)ml;
+            r->rev_len    = (uint32_t)rl;
+            memcpy(r->old_serial, oldid.serial, sl);
+            memcpy(r->new_serial, newid.serial, sl);
+            memcpy(r->old_model, oldid.model, ml);
+            memcpy(r->new_model, newid.model, ml);
+            memcpy(r->old_rev, oldid.rev, rl);
+            memcpy(r->new_rev, newid.rev, rl);
+            ++n;
+        }
+        if (!n) {
+            sp_log(SP_LOG_ERR, "disk: kernel mode has no usable drive rule");
+            return 0;
+        }
+    }
+
+    if (!sp_chan_disk(&hdr, rules, n, enable, &rep, 5000) || rep.status < 0) {
+        sp_log(SP_LOG_ERR,
+               "disk: kernel %s failed (status 0x%08x, stage 0x%02x)",
+               enable ? "arm" : "disarm", (unsigned)rep.status, rep.stage);
+        return 0;
+    }
+    sp_log(enable ? SP_LOG_OK : SP_LOG_INFO,
+           "disk: kernel hook %s (%u rule(s), hits=%llu)",
+           enable ? "armed" : "disarmed", n, (unsigned long long)rep.hits);
+    return 1;
+}
+
 int sp_disk_apply(SP_CTX* c, int restore) {
     sp_journal* j;
     unsigned i, reg_hits = 0;
 
     if (restore) {
         unsigned drift = 0;
-        int n = sp_journal_revert(JV_DISK, c->force, &drift);
+        int n;
+
+        /* The physical descriptor hook is independent of the journal: disarm
+         * it first so the real serial is visible again even on a machine whose
+         * journal was lost. */
+        if (sp_driver_ready()) (void)disk_kernel_apply(c, 0);
+
+        n = sp_journal_revert(JV_DISK, c->force, &drift);
         if (n == -1) {
             sp_log(SP_LOG_WARN, "disk: no journal to restore");
             return 0;
@@ -244,11 +311,26 @@ int sp_disk_apply(SP_CTX* c, int restore) {
             SP_DISK_ID newid;
             make_replacement(&c->disk.rule[i].oldid, &newid);
             sp_log(SP_LOG_INFO,
-                   "disk %u: model \"%s\" -> \"%s\" (PnP cache; IOCTL serial stays \"%s\")",
+                   "disk %u: model \"%s\" -> \"%s\" (%s)",
                    i, c->disk.rule[i].oldid.model, newid.model,
-                   c->disk.rule[i].oldid.serial);
+                   c->kernel ? "kernel IOCTL hook + PnP cache"
+                             : "PnP cache; IOCTL serial stays real");
         }
         return 1;
+    }
+
+    /* Kernel mode: compute the replacement identity once and hand that exact
+     * value to both the descriptor hook and the registry cache.  make_replacement
+     * is randomised, so recomputing it per consumer would leave the IOCTL reply
+     * and the PnP cache showing different strings. */
+    if (c->kernel) {
+        for (i = 0; i < c->disk.count; ++i)
+            make_replacement(&c->disk.rule[i].oldid, &c->disk.rule[i].newid);
+        if (!disk_kernel_apply(c, 1)) {
+            sp_log(SP_LOG_ERR,
+                   "disk: kernel mode requested but the descriptor hook did not arm");
+            return 0;
+        }
     }
 
     j = sp_journal_begin(JV_DISK);
@@ -258,7 +340,8 @@ int sp_disk_apply(SP_CTX* c, int restore) {
         SP_DISK_ID oldid = c->disk.rule[i].oldid;
         SP_DISK_ID newid;
         int hits;
-        make_replacement(&oldid, &newid);
+        if (c->kernel) newid = c->disk.rule[i].newid;
+        else make_replacement(&oldid, &newid);
         c->disk.rule[i].newid = newid;
 
         hits = patch_pnp_names(j, &oldid, &newid);
@@ -273,13 +356,13 @@ int sp_disk_apply(SP_CTX* c, int restore) {
                    "remain real", i, oldid.model);
         }
 
-        /* The blob records the serial plan even though the IOCTL path cannot
-         * be intercepted without a driver.  Restore uses it for reporting. */
+        /* The blob records the serial plan; restore uses it for reporting. */
         sp_journal_blob(j, oldid.path[0] ? oldid.path : "disk",
                         &oldid, sizeof oldid, &newid, sizeof newid);
         sp_log(SP_LOG_INFO,
-               "disk %u: serial plan \"%s\" -> \"%s\" (IOCTL unchanged)",
-               i, oldid.serial, newid.serial);
+               "disk %u: serial \"%s\" -> \"%s\" (%s)",
+               i, oldid.serial, newid.serial,
+               c->kernel ? "kernel IOCTL hook" : "IOCTL unchanged");
     }
 
     if (!sp_journal_commit(j)) {
@@ -287,7 +370,11 @@ int sp_disk_apply(SP_CTX* c, int restore) {
         sp_log(SP_LOG_ERR, "disk: journal write failed");
         return 0;
     }
-    if (!reg_hits) {
+    if (c->kernel) {
+        sp_log(SP_LOG_OK,
+               "disk: kernel hook armed; IOCTL_STORAGE_QUERY_PROPERTY, WMI and "
+               "SetupAPI now agree on the replacement identity");
+    } else if (!reg_hits) {
         sp_log(SP_LOG_WARN,
                "disk: registry-only mode changed no PnP value; the disk serial "
                "is still the real one");
@@ -351,4 +438,133 @@ int sp_disk_verify(SP_CTX* c) {
     sp_log(spoofed ? SP_LOG_OK : SP_LOG_WARN,
            "disk: SPOOFED=%u ORIGINAL=%u CHANGED=%u", spoofed, original, changed);
     return (int)(original + changed);
+}
+
+/* Read-only preflight report: what IOCTL_STORAGE_QUERY_PROPERTY still returns.
+ * The kernel build only rewrites the PnP cache, so the storage descriptor
+ * keeps the physical model and serial.  Changes nothing. */
+int sp_disk_residual_report(void) {
+    unsigned i, found = 0, misses = 0;
+    for (i = 0; i < SP_MAX_DISKS && misses < 4; ++i) {
+        SP_DISK_ID id;
+        if (!read_descriptor((int)i, &id, 1)) { ++misses; continue; }
+        misses = 0;
+        sp_log(SP_LOG_WARN,
+               "residual: %s model=\"%s\" rev=\"%s\" serial=\"%s\" "
+               "(IOCTL_STORAGE_QUERY_PROPERTY)",
+               id.path, id.model, id.rev, id.serial);
+        ++found;
+    }
+    if (!found)
+        sp_log(SP_LOG_INFO,
+               "residual: no physical drive descriptor readable (elevation needed?)");
+    return (int)found;
+}
+
+/* True when the PnP vendor key (Disk&Ven_..&Prod_<token>) names this model.
+ * The token keeps hyphens but replaces spaces with underscores and may be
+ * truncated, so a prefix match is the reliable test. */
+static int key_prod_matches(const char* vendor_key, const char* model) {
+    const char* p = find_ci(vendor_key, "Prod_");
+    char norm[256];
+    size_t i;
+    if (!p) return 0;
+    p += 5;
+    for (i = 0; model[i] && i + 1 < sizeof norm; ++i)
+        norm[i] = model[i] == ' ' ? '_' : model[i];
+    norm[i] = 0;
+    return p[0] && _strnicmp(p, norm, strlen(p)) == 0;
+}
+
+/* Walk the SCSI PnP cache and compare (or restore) FriendlyName/Model against
+ * the IOCTL descriptor.  c==NULL means read-only.  Returns the number of
+ * values restored when heal is set. */
+static int disk_pnp_sync(SP_CTX* c, int heal, unsigned* mismatches) {
+    static const char* names[] = { "FriendlyName", "Model" };
+    unsigned i, misses = 0, bad = 0, fixed = 0;
+    int dry = c ? c->dry_run : 1;
+
+    for (i = 0; i < SP_MAX_DISKS && misses < 4; ++i) {
+        SP_DISK_ID id;
+        char model[128];
+        char** vendors = NULL;
+        unsigned vc = 0, vi;
+        size_t m;
+
+        if (!read_descriptor((int)i, &id, 1)) { ++misses; continue; }
+        misses = 0;
+        strcpy_s(model, sizeof model, id.model);
+        m = strlen(model);
+        while (m && model[m - 1] == ' ') model[--m] = 0;
+        if (!model[0]) continue;
+
+        if (!sp_reg_enum_subkeys(SCSI_ENUM_KEY, &vendors, &vc)) continue;
+        for (vi = 0; vi < vc; ++vi) {
+            char vpath[512];
+            char** inst = NULL;
+            unsigned ic = 0, ii;
+            if (!key_prod_matches(vendors[vi], model)) continue;
+            _snprintf_s(vpath, sizeof vpath, _TRUNCATE, "%s\\%s",
+                        SCSI_ENUM_KEY, vendors[vi]);
+            if (!sp_reg_enum_subkeys(vpath, &inst, &ic)) continue;
+            for (ii = 0; ii < ic; ++ii) {
+                char ipath[768];
+                unsigned ni;
+                _snprintf_s(ipath, sizeof ipath, _TRUNCATE, "%s\\%s",
+                            vpath, inst[ii]);
+                for (ni = 0; ni < sizeof names / sizeof names[0]; ++ni) {
+                    char cur[512] = "";
+                    if (!sp_reg_get_str(ipath, names[ni], cur, sizeof cur))
+                        continue;
+                    if (_stricmp(cur, model) == 0) continue;
+                    ++bad;
+                    if (!heal) {
+                        sp_log(SP_LOG_WARN,
+                               "consistency: MISMATCH disk %s \"%s\" != hardware "
+                               "\"%s\"", names[ni], cur, model);
+                        continue;
+                    }
+                    if (dry) {
+                        sp_log(SP_LOG_INFO, "heal: disk %s \"%s\" -> \"%s\"",
+                               names[ni], cur, model);
+                        continue;
+                    }
+                    if (sp_reg_set_str(ipath, names[ni], model)) {
+                        sp_log(SP_LOG_OK, "heal: disk %s -> \"%s\"", names[ni],
+                               model);
+                        ++fixed;
+                    } else {
+                        sp_log(SP_LOG_WARN, "heal: disk %s write failed (%lu)",
+                               names[ni], GetLastError());
+                    }
+                }
+            }
+            sp_reg_free_list(inst, ic);
+        }
+        sp_reg_free_list(vendors, vc);
+    }
+    if (mismatches) *mismatches = bad;
+    return (int)fixed;
+}
+
+int sp_disk_heal(SP_CTX* c) {
+    unsigned bad = 0;
+    int fixed = disk_pnp_sync(c, 1, &bad);
+    if (c->dry_run) {
+        sp_log(SP_LOG_INFO, "heal: disk PnP plan (%u mismatch(es))", bad);
+        return 1;
+    }
+    if (bad && !fixed) {
+        sp_log(SP_LOG_WARN,
+               "heal: disk PnP values still disagree with the IOCTL descriptor");
+        return 0;
+    }
+    sp_log(SP_LOG_OK, "heal: disk PnP rebuilt from IOCTL (%d value(s))", fixed);
+    return 1;
+}
+
+int sp_disk_pnp_mismatch_report(void) {
+    unsigned bad = 0;
+    (void)disk_pnp_sync(NULL, 0, &bad);
+    return (int)bad;
 }

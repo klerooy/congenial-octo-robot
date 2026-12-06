@@ -59,6 +59,7 @@ int sp_winid_apply(SP_CTX* c, int restore) {
     {
         char guid[40];
         char sqm[44];
+        sp_id_reset("winid-machine");
         sp_guid(guid);
         _snprintf_s(sqm, sizeof sqm, _TRUNCATE, "{%s}", guid);
         {
@@ -84,9 +85,10 @@ int sp_winid_apply(SP_CTX* c, int restore) {
 
     {
         char pid[40];
+        sp_id_reset("winid-productid");
         _snprintf_s(pid, sizeof pid, _TRUNCATE, "00330-%05u-%05u-AA%03u",
-                    sp_rand32() % 100000u, sp_rand32() % 100000u,
-                    sp_rand32() % 1000u);
+                    sp_id32() % 100000u, sp_id32() % 100000u,
+                    sp_id32() % 1000u);
         if (c->dry_run) {
             sp_log(SP_LOG_INFO, "winid: ProductId -> %s", pid);
         } else if (journal_str(j, CV_KEY, "ProductId", pid)) {
@@ -101,7 +103,16 @@ int sp_winid_apply(SP_CTX* c, int restore) {
         DWORD olddate = 0, date;
         uint64_t oldtime = 0, ftime;
         DWORD now = (DWORD)(time(NULL));
-        date = now - (DWORD)(90u * 24 * 3600) - (sp_rand32() % (365u * 24 * 3600));
+        DWORD off;
+        int have_old = sp_reg_get_dword(CV_KEY, "InstallDate", &olddate);
+        sp_id_reset("winid-installdate");
+        off = (DWORD)(90u * 24 * 3600) + (sp_id32() % (365u * 24 * 3600));
+        /* Prefer the live value as the base so the fake install date does not
+         * drift forward every time apply runs. */
+        if (have_old && olddate > off + 86400u)
+            date = olddate - off;
+        else
+            date = now - off;
         ftime = ((uint64_t)date * 10000000ull) + 116444736000000000ull;
         if (c->dry_run) {
             sp_log(SP_LOG_INFO, "winid: InstallDate -> %lu", (unsigned long)date);

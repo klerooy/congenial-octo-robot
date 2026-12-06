@@ -1,7 +1,9 @@
 /* spoof.h - shared definitions for the RR hardware-identity spoofer.
  *
- * Driverless build.  Every vector writes registry keys, files or the NTFS boot
- * sector; no kernel driver is loaded, mapped or referenced.
+ * Kernel-level build.  The default mode loads driver\spoof_drv.sys through the
+ * byovd stage so the disk IOCTL, the physical SMBIOS table and the TPM reply
+ * agree with the registry view.  A registry-only fallback remains available
+ * with --no-driver for machines that cannot load the image.
  *
  * Identity vectors:
  *   disk      - PnP cache model strings (IOCTL serial needs a driver)
@@ -25,7 +27,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define SPOOF_VERSION "2.0-driverless"
+#define SPOOF_VERSION "2.1-kernel"
 
 /* Vector bits.  The GUI and CLI use the same masks. */
 #define VEC_DISK        0x0001u
@@ -41,7 +43,14 @@
 #define VEC_EXTRA       0x0400u
 #define VEC_TRACES      0x0800u
 #define VEC_HOSTNAME    0x1000u
-#define VEC_ALL         0x1FFFu
+#define VEC_GAMEIDS     0x2000u
+#define VEC_ALL         0x3FFFu
+
+/* Consistency-safe profile: only vectors whose spoofed value is also what the
+ * OS/device reports, so no registry-vs-hardware mismatch exists for an
+ * anti-cheat to cross-check.  The raw HWID stays real; see `consistency`. */
+#define VEC_STEALTH     (VEC_NIC | VEC_WINID | VEC_VOLUME | VEC_EXTRA | \
+                         VEC_TRACES | VEC_GAMEIDS | VEC_HOSTNAME)
 
 /* Journal vectors are numbered, one journal per vector. */
 #define JV_DISK    1u
@@ -79,6 +88,7 @@
 #define SP_OP_DISK         0x02u
 #define SP_OP_TPM          0x03u
 #define SP_OP_STAT         0x04u
+#define SP_OP_UNLOAD       0x05u
 #define SP_OP_STOP         0xFEu
 
 #define SP_WIRE_KEY        0x5A5A5A6Bu
@@ -106,6 +116,11 @@
 #define SP_ST_TPM_OK       0x80u
 #define SP_ST_TPM_NODRV    0x81u   /* \\??\\TPM device not found          */
 #define SP_ST_TPM_NOADM    0x82u   /* caller token is not elevated        */
+#define SP_ST_UNLOAD_OK    0x90u
+#define SP_ST_UNLOAD_NODRV 0x91u   /* \\Driver\\<service> not found       */
+#define SP_ST_UNLOAD_FAIL  0x92u   /* NtUnloadDriver rejected the request */
+#define SP_ST_UNLOAD_STUCK 0x93u   /* call accepted, \\Driver still named */
+#define SP_ST_UNLOAD_BUSY  0x94u   /* device referenced, unload deferred  */
 #define SP_ST_BAD         0x52u
 
 #pragma pack(push, 1)
@@ -163,7 +178,8 @@ typedef struct {
  * format carries big-endian; ek_type is a mask (1 = RSA-2048, 2 = ECC-P256). */
 typedef struct {
     uint32_t enabled;
-    uint32_t flags;          /* bit0 GetCapability, bit1 ReadPublic       */
+    uint32_t flags;          /* bit0 GetCapability, bit1 ReadPublic,
+                              * bit2 fail NV_Read of the EK certificate       */
     uint32_t manufacturer;   /* TPM_PT_MANUFACTURER, e.g. 'AMD\0'          */
     uint32_t vendor1, vendor2, vendor3, vendor4;
     uint32_t fw1, fw2;       /* TPM_PT_FIRMWARE_VERSION_1/2               */
@@ -197,7 +213,7 @@ typedef struct {
     int      force;
     int      dry_run;
     int      verbose;
-    int      no_driver;   /* retained for CLI compatibility; always 1 */
+    int      no_driver;   /* registry-only fallback selected by --no-driver */
     int      machine_sid;
     int      tpm_quote_key;
     char     volume[8];
@@ -205,6 +221,8 @@ typedef struct {
     char     new_hostname[256];
     int      traces_cleaned;
     int      keep_hostname;   /* cycle: leave an already-applied hostname alone */
+    int      stealth;         /* extra: skip SystemInformation and the CPU mirror */
+    int      kernel;          /* load driver\spoof_drv.sys through the byovd stage */
 
     SP_DISK_SET disk;
     int      disk_scan_ok;
@@ -232,18 +250,39 @@ const char* sp_vec_name(unsigned bit);
 int  sp_is_admin(void);
 void sp_random(void* buf, size_t n);
 uint32_t sp_rand32(void);
+uint64_t sp_id_seed(void);
+/* Diagnostics and dry runs must not create %ProgramData%\RRSpoof\id.dat;
+ * in read-only mode an existing seed is used and a missing one stays in
+ * memory only. */
+void sp_id_readonly(int on);
+void sp_id_reset(const char* tag);
+void sp_id_reset_bytes(const void* key, size_t n);
+uint32_t sp_id32(void);
+void sp_id_bytes(void* out, size_t n);
 void sp_guid(char out[40]);
 void sp_mac(char out[13]);
 void sp_hex(const unsigned char* in, size_t n, char* out);
 int  sp_parse_hex(const char* in, unsigned char* out, size_t cap);
+int  sp_sha1_hex(const void* data, size_t len, char out[41]);
 int  sp_mkdir(const char* path);
 int  sp_exists(const char* path);
+/* create=0 only builds the path; a diagnostic must not materialise
+ * %ProgramData%\RRSpoof just by asking whether a journal exists. */
+char* sp_progdata_path_ex(const char* name, int create);
 char* sp_progdata_path(const char* name);
+/* Remove %ProgramData%\RRSpoof only if it is empty (selftest cleanup). */
+void sp_progdata_cleanup_empty(void);
+void sp_exe_dir(char* out, size_t cap);
 void sp_sleep_ms(unsigned ms);
 int  sp_file_write(const char* path, const void* data, size_t n);
 int  sp_file_read(const char* path, void** out, size_t* n);
 void sp_rand_alnum(char* out, size_t cap, size_t n);
 void sp_mutate_serial(const char* src, char* out, size_t cap);
+/* Same mapping, but the tag is mixed into the stream so two SMBIOS fields with
+ * an identical placeholder ("To be filled by O.E.M.") do not produce the same
+ * fake serial. */
+void sp_mutate_serial_tag(const char* src, const char* tag, char* out,
+                          size_t cap);
 void sp_mutate_model(const char* src, char* out, size_t cap);
 void sp_mutate_date(const char* src, char* out, size_t cap);
 void sp_fit_model(const char* src, int gpu, char* out, size_t cap);
@@ -263,6 +302,20 @@ int  sp_reg_del(const char* path, const char* name);
 int  sp_reg_key_exists(const char* path);
 int  sp_reg_enum_subkeys(const char* path, char*** names, unsigned* count);
 void sp_reg_free_list(char** names, unsigned count);
+
+/* Restart the WMI provider hosts so cimwin32 re-reads the registry after an
+ * identity apply.  Without this the providers can keep serving boot-time
+ * values to the game for the whole session. */
+int  sp_refresh_wmi(void);
+/* Compare the identity WMI reports with the (spoofed) firmware cache.  Any
+ * mismatch is either a stale provider or a surviving original value. */
+int  sp_wmi_identity_mismatch(void);
+/* One property from ROOT\CIMV2, UTF-8.  Exists so the Unity id audit reads the
+ * exact same provider view the game does. */
+int  sp_wmi_get_str(const wchar_t* cls, const wchar_t* prop, char* out,
+                    DWORD cap);
+/* 1 while ROB RUN.exe or its EAC launcher is running. */
+int  sp_game_running(void);
 
 /* ---- journal ----------------------------------------------------------- */
 #define SP_JK_REG  1u
@@ -299,11 +352,23 @@ int  sp_journal_parts(char* full, char** path, char** value);
 int sp_disk_scan(SP_CTX* c, int verbose);
 int sp_disk_apply(SP_CTX* c, int restore);
 int sp_disk_verify(SP_CTX* c);
+/* Read-only preflight report: what IOCTL_STORAGE_QUERY_PROPERTY still returns. */
+int sp_disk_residual_report(void);
+/* Rebuild the PnP FriendlyName/Model from the IOCTL descriptor (no journal
+ * needed).  Used to undo a lost-journal disk spoof. */
+int sp_disk_heal(SP_CTX* c);
+/* Count of PnP values that disagree with the IOCTL descriptor. */
+int sp_disk_pnp_mismatch_report(void);
 
 int sp_smbios_scan(SP_CTX* c, int verbose);
 int sp_smbios_apply(SP_CTX* c, int restore);
 int sp_smbios_verify(SP_CTX* c);
 int sp_smbios_selftest(void);
+/* Read-only preflight report: what the raw firmware table still exposes. */
+int sp_smbios_residual_report(void);
+/* 1 = mssmbios cache equals the raw table, 0 = differs (tamper signal),
+ * -1 = one of the two is unreadable. */
+int sp_smbios_cache_matches_firmware(void);
 
 /* The identity strings the firmware currently exposes (already patched when
  * the physical vector ran).  The BIOS registry vector mirrors these so both
@@ -315,15 +380,27 @@ typedef struct {
     char sys_manufacturer[160];
     char sys_product[160];
     char sys_version[160];
+    char sys_serial[160];
     char sys_sku[160];
     char sys_family[160];
+    char uuid[40];
     char board_manufacturer[160];
     char board_product[160];
     char board_version[160];
+    char board_serial[160];
 } SP_FW_ID;
 int sp_smbios_read_id(SP_FW_ID* out);
+/* Same, but reads the physical firmware table first (ignores the spoofed
+ * mssmbios cache).  This is the hardware truth heal rebuilds from. */
+int sp_smbios_read_fw_id(SP_FW_ID* out);
+/* Write the raw firmware blob back to the mssmbios cache. */
+int sp_smbios_heal(SP_CTX* c);
 int sp_biosreg_apply(SP_CTX* c, int restore);
 int sp_biosreg_verify(SP_CTX* c);
+/* Rebuild HKLM\HARDWARE\...\BIOS from the raw firmware table. */
+int sp_biosreg_heal(SP_CTX* c);
+/* Count of BIOS mirror values that disagree with the raw firmware table. */
+int sp_biosreg_mismatch_report(void);
 
 int sp_nic_apply(SP_CTX* c, int restore);
 int sp_nic_verify(SP_CTX* c);
@@ -331,6 +408,8 @@ int sp_nic_verify(SP_CTX* c);
 int sp_gpu_apply(SP_CTX* c, int restore);
 int sp_gpu_verify(SP_CTX* c);
 int sp_gpu_repair(SP_CTX* c);
+/* Read-only preflight report: the adapter's real PCI VendorId/DeviceId. */
+int sp_gpu_residual_report(void);
 
 int sp_monitor_apply(SP_CTX* c, int restore);
 int sp_monitor_verify(SP_CTX* c);
@@ -348,9 +427,45 @@ int sp_tpm_present(void);
 
 int sp_extra_apply(SP_CTX* c, int restore);
 int sp_extra_verify(SP_CTX* c);
+/* Rebuild Control\SystemInformation from the raw firmware table and delete the
+ * spoofed ComputerHardwareId(s) so Windows recomputes them. */
+int sp_extra_heal(SP_CTX* c);
+/* Rewrite ProcessorNameString in every CPU subkey from the CPUID brand. */
+int sp_cpu_heal(SP_CTX* c);
+/* Read-only preflight report: what CPUID still returns for this processor. */
+int sp_cpu_residual_report(void);
+/* 1 = registry ProcessorNameString agrees with the CPUID brand, 0 = differs,
+ * -1 = one of the two is unreadable. */
+int sp_cpu_registry_matches_cpuid(void);
+/* Count of Control\SystemInformation strings that disagree with the raw
+ * firmware table.  -1 when the firmware identity is unreadable. */
+int sp_sysinfo_mismatch_report(void);
 
 int sp_traces_apply(SP_CTX* c, int restore);
 int sp_traces_verify(SP_CTX* c);
+
+/* Game-side identity caches (Sentry installation ids, Unity Connect ids in
+ * HKCU\Software\Kefir, EOS/DevToDev leftovers).  Reset is one-way: the game
+ * regenerates these on the next launch, so there is no journal and no restore.
+ * apply returns 0 only when the files were locked (normally: game running). */
+int sp_gameids_apply(SP_CTX* c, int restore);
+int sp_gameids_verify(SP_CTX* c);
+void sp_gameids_audit(void);
+int sp_gameids_selftest(void);
+
+/* Unity Windows deviceUniqueIdentifier = SHA1(BaseBoard.SerialNumber +
+ * BIOS.SerialNumber + OperatingSystem.SerialNumber), all three read through
+ * WMI.  It is the single hardware id the game sends to Sentry and to its
+ * backend, so the audit computes it from the live provider view. */
+int sp_unity_id_compute(char out[41], char* board, size_t board_cap,
+                        char* bios, size_t bios_cap, char* os, size_t os_cap);
+/* Record the id before the first apply; a later preflight compares against it */
+int sp_unity_baseline_save(void);
+int sp_unity_baseline_read(char out[41]);
+int sp_unity_selftest(void);
+/* 1 = live id equals the recorded baseline (the banned id is still live). */
+int sp_unity_id_unchanged(void);
+void sp_unity_id_audit(void);
 
 int sp_hostname_apply(SP_CTX* c, int restore);
 int sp_hostname_verify(SP_CTX* c);
@@ -365,6 +480,7 @@ int  sp_chan_disk(const SP_DISK_HDR* hdr, const SP_RULE* rules,
                   uint32_t count, int enabled, SP_REP* rep, int timeout_ms);
 int  sp_chan_tpm(const SP_TPM_HDR* hdr, SP_REP* rep, int timeout_ms);
 int  sp_chan_stat(SP_REP* rep, int timeout_ms);
+int  sp_chan_unload(const char* service, SP_REP* rep, int timeout_ms);
 unsigned sp_chan_dump(unsigned char* out, unsigned cap);
 int  sp_chan_stop(void);
 
@@ -372,6 +488,9 @@ int  sp_chan_stop(void);
 int  sp_driver_load(const char* exe_dir, int verbose);
 int  sp_driver_ready(void);
 void sp_driver_unload_hint(void);
+/* 1 when a module staged from %TEMP% matches a known BYOVD vehicle, i.e. the
+ * image a protected game names in "unload ~XXXXXXXX.sys before launching". */
+int  sp_resident_vehicle(char* name, DWORD cap);
 
 /* ---- engine ------------------------------------------------------------ */
 int  sp_engine_scan(SP_CTX* c);
@@ -380,6 +499,18 @@ int  sp_engine_verify(SP_CTX* c);
 int  sp_engine_restore(SP_CTX* c);
 int  sp_engine_cycle(SP_CTX* c);
 int  sp_engine_preflight(SP_CTX* c);
+/* Read-only report of the identifiers that still come from the hardware. */
+void sp_engine_residual_report(SP_CTX* c);
+/* Read-only identity inventory for `audit`: registry/OS values plus which
+ * journals are currently active. */
+void sp_engine_audit_ids(void);
+/* Read-only report of registry-vs-hardware mismatches (anti-cheat tamper
+ * signals).  Returns the number of mismatches found. */
+int  sp_engine_consistency_report(SP_CTX* c);
+/* Rebuild every registry view that can be derived from the hardware, so a
+ * contaminated machine (spoofed registry, lost journals) can be returned to a
+ * consistent state without a backup. */
+int  sp_engine_heal(SP_CTX* c);
 int  sp_engine_repair(SP_CTX* c);
 int  sp_engine_selftest(void);
 void sp_engine_defaults(SP_CTX* c);

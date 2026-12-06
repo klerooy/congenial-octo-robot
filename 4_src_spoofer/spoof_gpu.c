@@ -59,12 +59,13 @@ static void pick_gpu(char* out, size_t cap, const char* src) {
     } else if (src && strstr(src, "Intel")) {
         list = intel; n = sizeof intel / sizeof intel[0];
     }
+    sp_id_reset(src && src[0] ? src : "gpu");
     /* Never keep the model that is already installed: a same-name "spoof" is
      * worse than no spoof, because it looks applied in the journal while DXGI,
      * SetupAPI and WMI still report the real card (this happened with the
      * random pick landing on the original 4070 SUPER). */
     for (tries = 0; tries < 64; ++tries) {
-        pick = sp_rand32() % n;
+        pick = sp_id32() % n;
         if (!src || _stricmp(list[pick], src) != 0) break;
     }
     if (src && _stricmp(list[pick], src) == 0)
@@ -399,4 +400,34 @@ int sp_gpu_verify(SP_CTX* c) {
     sp_log(spoofed ? SP_LOG_OK : SP_LOG_WARN,
            "gpu: SPOOFED=%u ORIGINAL=%u CHANGED=%u", spoofed, original, changed);
     return (int)(original + changed);
+}
+
+/* Read-only preflight report.  The display name is spoofed but the adapter's
+ * PCI VendorId/DeviceId is read straight from the device and cannot be changed
+ * without a kernel hook.  MatchingDeviceId still carries the real IDs. */
+int sp_gpu_residual_report(void) {
+    char** subs = NULL;
+    unsigned count = 0, i, found = 0;
+
+    if (!sp_reg_enum_subkeys(GPU_CLASS_KEY, &subs, &count) || !count) {
+        sp_reg_free_list(subs, count);
+        sp_log(SP_LOG_INFO, "residual: no display class entries");
+        return 0;
+    }
+    for (i = 0; i < count; ++i) {
+        char path[512], desc[256] = "", match[256] = "", chip[256] = "";
+        _snprintf_s(path, sizeof path, _TRUNCATE, "%s\\%s", GPU_CLASS_KEY, subs[i]);
+        if (!sp_reg_get_str(path, "DriverDesc", desc, sizeof desc) || !desc[0])
+            continue;
+        sp_reg_get_str(path, "MatchingDeviceId", match, sizeof match);
+        sp_reg_get_str(path, "HardwareInformation.ChipType", chip, sizeof chip);
+        sp_log(SP_LOG_WARN,
+               "residual: display %s desc=\"%s\" pci=\"%s\" chip=\"%s\" "
+               "(PCI ids are read from the device)",
+               subs[i], desc, match, chip);
+        ++found;
+    }
+    sp_reg_free_list(subs, count);
+    if (!found) sp_log(SP_LOG_INFO, "residual: no display adapter found");
+    return (int)found;
 }

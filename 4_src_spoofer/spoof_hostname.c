@@ -21,9 +21,10 @@ static void gen_hostname(char* out, size_t cap, const char* current) {
         "DESKTOP", "PC", "WIN", "HOME", "WS", "LAPTOP"
     };
     unsigned tries;
+    sp_id_reset(current && current[0] ? current : "hostname");
     for (tries = 0; tries < 16; ++tries) {
-        unsigned pick = sp_rand32() % (sizeof prefixes / sizeof prefixes[0]);
-        unsigned num = sp_rand32() % 900000u + 100000u;
+        unsigned pick = sp_id32() % (sizeof prefixes / sizeof prefixes[0]);
+        unsigned num = sp_id32() % 900000u + 100000u;
         _snprintf_s(out, cap, _TRUNCATE, "%s-%06u", prefixes[pick], num);
         if (!current || _stricmp(out, current) != 0) return;
     }
@@ -90,7 +91,7 @@ int sp_hostname_apply(SP_CTX* c, int restore) {
                        "hostname: SetComputerNameExA(\"%s\") failed (%lu)",
                        oldname, GetLastError());
         }
-        n = sp_journal_revert(JV_HOSTNAME, c->force, &drift);
+        n = sp_journal_revert(JV_HOSTNAME, 1, &drift);
         if (n == -1) {
             sp_log(SP_LOG_WARN, "hostname: no journal to restore");
             return 0;
@@ -100,11 +101,15 @@ int sp_hostname_apply(SP_CTX* c, int restore) {
                    "hostname: one or more restore writes failed; journal kept");
             return 0;
         }
-        if (drift && !c->force) {
-            sp_log(SP_LOG_WARN,
-                   "hostname: %u value(s) drifted; journal kept (use --force)", drift);
-            return 0;
-        }
+        /* SetComputerNameExA makes Windows rewrite Tcpip\Parameters\Hostname
+         * and NV Hostname, so a value that no longer matches the journaled
+         * "new" string is an OS normalisation, not a user edit.  Always settle
+         * the journal back to the original instead of leaving it behind and
+         * blocking the next apply. */
+        if (drift)
+            sp_log(SP_LOG_INFO,
+                   "hostname: %u OS-normalised value(s) forced back to the original",
+                   drift);
         sp_log(SP_LOG_OK, "hostname: restored %d value(s), drift=%u", n, drift);
         sp_log(SP_LOG_WARN, "hostname: reboot required for full effect");
         return 1;

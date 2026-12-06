@@ -15,10 +15,13 @@
  *   0x00010007  the reply is rewritten from a completion routine planted only
  *               in the topmost stack location of the IRP; lower partmgr hops
  *               (volume, partition, disk) pass through untouched
+ *   0x00010008  OP_UNLOAD: the resident image retires the borrowed vehicle
+ *               (needed for signeddrv, whose IoCreateDriver wrapper leaves the
+ *               service driver object without a DriverUnload)
  */
 #ifndef SPOOF_PROTO_H
 #define SPOOF_PROTO_H
 
-#define SPOOF_WIRE_PROTO 0x00010007u
+#define SPOOF_WIRE_PROTO 0x00010008u
 
 #endif /* SPOOF_PROTO_H */

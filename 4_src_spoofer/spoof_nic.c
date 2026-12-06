@@ -177,9 +177,10 @@ int sp_nic_apply(SP_CTX* c, int restore) {
             char oldmac[13], newmac[13];
             unsigned char nm[6];
             memcpy(nm, list[i].mac, 6);
-            nm[3] = (unsigned char)sp_rand32();
-            nm[4] = (unsigned char)sp_rand32();
-            nm[5] = (unsigned char)sp_rand32();
+            sp_id_reset_bytes(list[i].mac, 6);
+            nm[3] = (unsigned char)sp_id32();
+            nm[4] = (unsigned char)sp_id32();
+            nm[5] = (unsigned char)sp_id32();
             nm[0] = (unsigned char)(nm[0] & 0xFE);   /* unicast */
             mac_to_hex(list[i].mac, oldmac);
             mac_to_hex(nm, newmac);
@@ -203,9 +204,10 @@ int sp_nic_apply(SP_CTX* c, int restore) {
          * administered bit (0x02) is what virtual adapters use, and games flag
          * it, so the address stays globally administered and unicast. */
         memcpy(nm, n->mac, 6);
-        nm[3] = (unsigned char)sp_rand32();
-        nm[4] = (unsigned char)sp_rand32();
-        nm[5] = (unsigned char)sp_rand32();
+        sp_id_reset_bytes(n->mac, 6);
+        nm[3] = (unsigned char)sp_id32();
+        nm[4] = (unsigned char)sp_id32();
+        nm[5] = (unsigned char)sp_id32();
         nm[0] = (unsigned char)(nm[0] & 0xFE);
         mac_to_hex(nm, newhex);
         mac_to_hex(n->mac, oldhex);

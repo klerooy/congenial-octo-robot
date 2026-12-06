@@ -40,17 +40,20 @@ static void mutate_edid(const unsigned char* in, unsigned len, unsigned char* ou
 
     memcpy(out, in, len);
     if (len < 128) return;
+    /* The EDID of a given panel is stable, so key the fake descriptors on it:
+     * re-apply produces the same manufacturer/serial/name. */
+    sp_id_reset_bytes(in, len < 32 ? len : 32);
 
     /* Manufacturer id: three letters packed 5 bits each, big endian. */
     {
-        unsigned a = 1 + (sp_rand32() % 26);
-        unsigned b = 1 + (sp_rand32() % 26);
-        unsigned c = 1 + (sp_rand32() % 26);
+        unsigned a = 1 + (sp_id32() % 26);
+        unsigned b = 1 + (sp_id32() % 26);
+        unsigned c = 1 + (sp_id32() % 26);
         unsigned id = (a << 10) | (b << 5) | c;
         out[8] = (unsigned char)(id >> 8);
         out[9] = (unsigned char)(id & 0xFF);
     }
-    seed = sp_rand32();
+    seed = sp_id32();
     out[10] = (unsigned char)seed; out[11] = (unsigned char)(seed >> 8);
     out[12] = (unsigned char)(seed >> 16); out[13] = (unsigned char)(seed >> 24);
     out[14] = (unsigned char)(seed >> 8); out[15] = (unsigned char)(seed >> 24);
@@ -58,7 +61,7 @@ static void mutate_edid(const unsigned char* in, unsigned len, unsigned char* ou
     out[17] = (unsigned char)(30 + (seed % 6));         /* year - 1990   */
 
     sp_rand_alnum(serial, sizeof serial, 8);
-    strcpy_s(name, sizeof name, names[sp_rand32() % 4]);
+    strcpy_s(name, sizeof name, names[sp_id32() % 4]);
 
     for (i = 54; i + 18 <= 126; i += 18) {
         if (out[i] == 0 && out[i + 1] == 0 && out[i + 2] == 0 &&

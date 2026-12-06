@@ -187,7 +187,20 @@ int sp_volume_apply(SP_CTX* c, int restore) {
         drive = rec.drive;
     }
 
-    sp_random(want, 8);
+    {
+        /* Key on the raw boot-sector serial, not the mounted one.  After a
+         * restore the mounted serial is still the previous replacement until
+         * the next mount, so keying on it would hand out a new identity every
+         * cycle; the on-disk original keeps the replacement stable. */
+        unsigned char key[5];
+        key[0] = (unsigned char)rec.drive;
+        if (!c->dry_run)
+            memcpy(key + 1, rec.old8, 4);
+        else
+            memcpy(key + 1, &rec.old_dword, 4);
+        sp_id_reset_bytes(key, sizeof key);
+    }
+    sp_id_bytes(want, 8);
     want[0] |= 1;                       /* non-zero serial */
     rec.new_dword = (DWORD)want[0] | ((DWORD)want[1] << 8) |
                     ((DWORD)want[2] << 16) | ((DWORD)want[3] << 24);
@@ -224,7 +237,8 @@ int sp_volume_apply(SP_CTX* c, int restore) {
 
 int sp_volume_verify(SP_CTX* c) {
     sp_journal* j = sp_journal_open(JV_VOLUME);
-    unsigned spoofed = 0, original = 0, changed = 0, unreadable = 0, seen = 0;
+    unsigned spoofed = 0, original = 0, changed = 0, unreadable = 0, pending = 0;
+    unsigned seen = 0;
     unsigned kind;
     char* name;
     DWORD type, oldlen, newlen;
@@ -237,6 +251,8 @@ int sp_volume_verify(SP_CTX* c) {
                           &newv, &newlen)) {
         VOL_REC rec;
         unsigned char live[8];
+        DWORD mounted = 0;
+        char root[4] = { 0, ':', '\\', 0 };
         if (kind != SP_JK_BLOB || newlen != sizeof rec) continue;
         ++seen;
         memcpy(&rec, newv, sizeof rec);
@@ -249,14 +265,29 @@ int sp_volume_verify(SP_CTX* c) {
         if (memcmp(live, rec.new8, 8) == 0) ++spoofed;
         else if (memcmp(live, rec.old8, 8) == 0) ++original;
         else ++changed;
+
+        /* The boot sector is already spoofed, but the mounted volume keeps
+         * the old serial until the next mount.  EAC reads the mounted value,
+         * so a pending serial is not ready even when the raw bytes match. */
+        root[0] = rec.drive;
+        if (GetVolumeInformationA(root, NULL, 0, &mounted, NULL, NULL, NULL, 0) &&
+            mounted != rec.new_dword) {
+            sp_log(SP_LOG_WARN,
+                   "volume %c: mounted serial %08lX != on-disk %08lX; reboot "
+                   "required", rec.drive, (unsigned long)mounted,
+                   (unsigned long)rec.new_dword);
+            ++pending;
+        }
     }
     sp_journal_close(j);
     if (!seen) {
         sp_log(SP_LOG_WARN, "volume: journal has no volume record");
         return 1;
     }
-    sp_log((spoofed && !original && !changed && !unreadable) ? SP_LOG_OK : SP_LOG_WARN,
-           "volume: SPOOFED=%u ORIGINAL=%u CHANGED=%u UNREADABLE=%u",
-           spoofed, original, changed, unreadable);
-    return (int)(original + changed + unreadable);
+    sp_log((spoofed && !original && !changed && !unreadable && !pending)
+               ? SP_LOG_OK
+               : SP_LOG_WARN,
+           "volume: SPOOFED=%u ORIGINAL=%u CHANGED=%u UNREADABLE=%u PENDING=%u",
+           spoofed, original, changed, unreadable, pending);
+    return (int)(original + changed + unreadable + pending);
 }

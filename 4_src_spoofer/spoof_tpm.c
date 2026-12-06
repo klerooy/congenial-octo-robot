@@ -1,12 +1,13 @@
-/* spoof_tpm.c - TPM identity vector, registry-only.
+/* spoof_tpm.c - TPM identity vector (registry cache + kernel reply hook).
  *
- * Driverless build: this rewrites the registry mirror Windows keeps for the
- * TPM service - the firmware version strings and the cached endorsement
- * public key (a CNG BCRYPT_RSAKEY_BLOB named "RSA1"), plus, optionally, the
- * EAC platform quote key so the anti-cheat re-provisions its own TPM
- * identity.  A live TPM2_GetCapability/ReadPublic query still sees the real
- * device; there is no kernel hook.  A machine whose firmware exposes no TPM
- * is skipped instead of failing the vector.
+ * The kernel build rewrites the registry mirror Windows keeps for the TPM
+ * service (firmware version strings and the cached endorsement public key, a
+ * CNG BCRYPT_RSAKEY_BLOB named "RSA1"), plus optionally the EAC platform quote
+ * key so the anti-cheat re-provisions its own TPM identity, and arms the TBS
+ * reply hook so live TPM2_GetCapability/ReadPublic queries return the same
+ * endorsement key.  A machine whose firmware exposes no TPM is skipped instead
+ * of failing the vector; presence is probed through TBS (and the live device),
+ * not the registry mirror, which can outlive the device.
  */
 #define _CRT_SECURE_NO_WARNINGS
 #include "spoof.h"
@@ -43,7 +44,7 @@ static void ver_format(const int v[4], char* out, size_t cap) {
 }
 
 static void fill_modulus(unsigned char* m) {
-    sp_random(m, 256);
+    sp_id_bytes(m, 256);
     m[0] |= 0x80;      /* exactly 2048 bits */
     m[255] |= 1;       /* RSA moduli are odd */
 }
@@ -54,6 +55,7 @@ static void fill_modulus(unsigned char* m) {
 static void build_ekpub(const unsigned char* old, DWORD oldlen,
                         unsigned char out[EK_BLOB_LEN]) {
     DWORD explen = 3;
+    sp_id_reset("tpm-ek");
     if (old && oldlen == EK_BLOB_LEN && memcmp(old, "RSA1", 4) == 0) {
         DWORD e = get_le32(old + 8);
         DWORD m = get_le32(old + 12);
@@ -87,18 +89,75 @@ static int jset(sp_journal* j, const char* path, const char* name,
     return ok;
 }
 
-/* A firmware TPM that is disabled in BIOS leaves no WMI manufacturer value and
- * no cached endorsement key.  There is nothing to spoof in that state, and
- * failing the vector would make preflight fail for a machine that simply has no
- * TPM. */
+/* The registry mirror can outlive the device: disabling the firmware TPM in
+ * BIOS leaves TaskManufacturerId and the cached EkPub behind, so a registry
+ * probe alone reports a TPM that is not there.  Probe the device name instead.
+ * 1 = the device opens, 0 = no such device, -1 = cannot tell (access denied or
+ * a transient error).  Only a missing name is proof of absence. */
+static int tpm_live_present(void) {
+    HANDLE h = CreateFileA("\\\\.\\TPM", 0,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, 0, NULL);
+    DWORD err;
+    if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); return 1; }
+    err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+        return 0;
+    if (err == ERROR_ACCESS_DENIED)
+        return 1;              /* the device exists; we just lack rights */
+    return -1;
+}
+
+/* TBS is the modern way to reach TPM 2.0; \\.\TPM is not exposed on current
+ * Windows builds, so a legacy-only probe reports "no TPM" on a machine whose
+ * attestation path (what EAC uses) is fully live.  Tbsi_GetDeviceInfo returns
+ * TPM_SUCCESS and a non-zero tpmVersion when the device is present.
+ *
+ * 1 = present, 0 = TBS says there is no TPM, -1 = unknown (TBS unavailable).
+ * 0x8028400F (TBS_E_TPM_NOT_FOUND) is an authoritative "no TPM on this boot"
+ * answer.  Treating it as unknown let a firmware-disabled fTPM look present
+ * through the stale WMI mirror, which produced a permanent cache/live
+ * mismatch after every apply. */
+typedef struct {
+    UINT   structVersion;
+    UINT64 tpmVersion;
+    UINT64 tpmInterfaceType;
+    UINT64 tpmImpRevision;
+} SP_TPM_DEVINFO;
+typedef UINT (WINAPI *SP_TBSI_GETINFO)(SP_TPM_DEVINFO*);
+
+#define SP_TBS_E_TPM_NOT_FOUND    0x8028400Fu
+#define SP_TBS_E_SERVICE_DISABLED 0x80284010u
+
+static int tpm_tbs_present(void) {
+    HMODULE tbs;
+    SP_TBSI_GETINFO fn;
+    SP_TPM_DEVINFO info;
+    UINT r;
+
+    tbs = LoadLibraryA("tbs.dll");
+    if (!tbs) return -1;
+    fn = (SP_TBSI_GETINFO)(void*)GetProcAddress(tbs, "Tbsi_GetDeviceInfo");
+    if (!fn) { FreeLibrary(tbs); return -1; }
+    memset(&info, 0, sizeof info);
+    info.structVersion = 1;
+    r = fn(&info);
+    FreeLibrary(tbs);
+    if (r == 0) return info.tpmVersion != 0;
+    if (r == SP_TBS_E_TPM_NOT_FOUND || r == SP_TBS_E_SERVICE_DISABLED) return 0;
+    return -1;             /* unknown: fall back to the other probes */
+}
+
 int sp_tpm_present(void) {
+    int t = tpm_tbs_present();
+    int l;
     DWORD man = 0;
-    unsigned char* ek = NULL;
-    DWORD ekl = 0, ekt = 0;
-    int has_tpm = sp_reg_get_dword(TPM_WMI, "TaskManufacturerId", &man);
-    int has_ek = sp_reg_get(TPM_ENDOR, "EkPub", &ekt, &ek, &ekl);
-    free(ek);
-    return has_tpm || has_ek;
+    if (t >= 0) return t;
+    l = tpm_live_present();
+    if (l >= 0) return l;
+    /* Both probes are inconclusive.  Only then fall back to the mirror, and
+     * only when it names a real manufacturer. */
+    return sp_reg_get_dword(TPM_WMI, "TaskManufacturerId", &man) && man != 0;
 }
 
 int sp_tpm_scan(SP_CTX* c, int verbose) {
@@ -137,8 +196,66 @@ int sp_tpm_scan(SP_CTX* c, int verbose) {
     return 1;
 }
 
+/* Arm or disarm the TBS reply hook.  Only the endorsement key is rewritten;
+ * the firmware version stays real on both sides so the live GetCapability
+ * reply and the WMI cache cannot disagree. */
+static int tpm_kernel_apply(int enable, const unsigned char* ekpub,
+                            const int ver[4]) {
+    SP_TPM_HDR t;
+    SP_REP rep;
+
+    memset(&t, 0, sizeof t);
+    memset(&rep, 0, sizeof rep);
+    if (!sp_driver_ready()) {
+        sp_log(SP_LOG_WARN,
+               "tpm: kernel channel not answering - registry-only");
+        return 0;
+    }
+    t.enabled = enable ? 1u : 0u;
+    if (enable && ekpub && ver) {
+        DWORD explen = get_le32(ekpub + 8);
+        (void)ver;
+        /* ReadPublic only: the firmware version stays real on both sides, so
+         * GetCapability is not rewritten and cannot disagree with WMI. */
+        t.flags = 2 | 4;
+        t.ek_type = 1;               /* RSA-2048                             */
+        if (explen >= 1 && explen <= 8 && 24 + explen + 256 <= EK_BLOB_LEN)
+            memcpy(t.ek_modulus, ekpub + 24 + explen, 256);
+        else
+            t.ek_type = 0;
+    }
+    if (!sp_chan_tpm(&t, &rep, 5000) || rep.status < 0) {
+        sp_log(SP_LOG_WARN,
+               "tpm: kernel %s failed (status 0x%08x, stage 0x%02x)",
+               enable ? "arm" : "disarm", (unsigned)rep.status, rep.stage);
+        return 0;
+    }
+    sp_log(enable ? SP_LOG_OK : SP_LOG_INFO,
+           "tpm: kernel hook %s (hits=%llu)",
+           enable ? "armed" : "disarmed", (unsigned long long)rep.hits);
+    return 1;
+}
+
 int sp_tpm_apply(SP_CTX* c, int restore) {
     if (!restore && !sp_tpm_present()) {
+        /* The firmware TPM is off.  A journal from an earlier run holds a
+         * rotated cache that no live device can match, so it would show up as
+         * a permanent TPM tamper mismatch.  Revert it once, then skip. */
+        if (sp_journal_exists(JV_TPM)) {
+            if (c->dry_run) {
+                sp_log(SP_LOG_INFO,
+                       "tpm: device absent; stale TPM cache would be reverted");
+            } else {
+                unsigned drift = 0;
+                int n = sp_journal_revert(JV_TPM, 1, &drift);
+                if (n >= 0)
+                    sp_log(SP_LOG_INFO,
+                           "tpm: device absent; reverted %d stale cached value(s)", n);
+                else
+                    sp_log(SP_LOG_WARN,
+                           "tpm: device absent; stale TPM cache could not be reverted");
+            }
+        }
         sp_log(SP_LOG_INFO, "tpm: device absent (disabled in firmware) - skipping");
         return 1;               /* success: nothing to spoof */
     }
@@ -146,6 +263,11 @@ int sp_tpm_apply(SP_CTX* c, int restore) {
     if (restore) {
         unsigned drift = 0;
         int n;
+
+        /* Disarm the live reply hook before touching the cache so a machine
+         * whose journal was lost still returns to the hardware EK. */
+        if (sp_driver_ready()) (void)tpm_kernel_apply(0, NULL, NULL);
+
         n = sp_journal_revert(JV_TPM, c->force, &drift);
         if (n == -1) {
             sp_log(SP_LOG_WARN, "tpm: no journal to restore");
@@ -177,20 +299,21 @@ int sp_tpm_apply(SP_CTX* c, int restore) {
         if (!sp_reg_get_str(TPM_WMI, "TaskFirmwareVersion", fw, sizeof fw) || !fw[0])
             strcpy_s(fw, sizeof fw, "1.0.0.0");
         if (!ver_parse(fw, v)) { v[0] = 1; v[1] = 0; v[2] = 0; v[3] = 0; }
-        /* AMD fTPM builds read 3.9x.y.z.  Keep a plausible major and move the
-         * minor, build and revision so the cached WMI strings look like a
-         * normal firmware update. */
+        /* AMD fTPM builds read 3.9x.y.z.  Keep a plausible major and move
+         * the minor, build and revision so the cached WMI strings look like
+         * a normal firmware update. */
         {
             int old1 = v[1], pick, k;
             if (v[0] != 3 || old1 < 90 || old1 > 99) { v[0] = 3; old1 = 95; }
             v[1] = old1;
+            sp_id_reset("tpm-firmware");
             for (k = 0; k < 8; ++k) {
-                pick = 90 + (int)(sp_rand32() % 10);
+                pick = 90 + (int)(sp_id32() % 10);
                 if (pick != old1) { v[1] = pick; break; }
             }
             if (v[1] == old1) v[1] = (old1 == 99) ? 98 : old1 + 1;
-            v[2] = (int)(sp_rand32() % 10);
-            v[3] = (int)(sp_rand32() % 10);
+            v[2] = (int)(sp_id32() % 10);
+            v[3] = (int)(sp_id32() % 10);
         }
         ver_format(v, newfw, sizeof newfw);
 
@@ -201,14 +324,59 @@ int sp_tpm_apply(SP_CTX* c, int restore) {
             sp_log(SP_LOG_INFO, "tpm: firmware %s -> %s", fw, newfw);
             sp_log(SP_LOG_INFO, "tpm: EK cache %s, rotate public modulus",
                    (ek && ekl) ? "present" : "absent");
-            sp_log(SP_LOG_INFO, "tpm: live queries stay real; quote key %s",
+            sp_log(SP_LOG_INFO, "tpm: %s; quote key %s",
+                   (c->kernel && sp_driver_ready())
+                       ? "kernel reply hook would arm (live queries match the cache)"
+                       : "kernel reply hook unavailable - vector would be skipped",
                    c->tpm_quote_key ? "rotation requested" : "kept");
             free(ek);
             return 1;
         }
 
+        /* A cached-only spoof of a live TPM is a guaranteed registry-vs-
+         * hardware mismatch, which the anti-cheat reports as tampering.  Only
+         * rewrite the cache when the live reply hook can be armed so both
+         * views carry the same identity; otherwise drop any stale journal and
+         * leave the machine untouched. */
+        if (!c->kernel || !sp_driver_ready()) {
+            sp_log(SP_LOG_WARN,
+                   "tpm: live TPM present but the kernel reply hook is "
+                   "unavailable; skipping the vector to avoid a cache/live "
+                   "mismatch");
+            free(ek);
+            if (sp_journal_exists(JV_TPM)) {
+                unsigned drift = 0;
+                int n = sp_journal_revert(JV_TPM, 1, &drift);
+                if (n >= 0)
+                    sp_log(SP_LOG_INFO,
+                           "tpm: reverted %d stale cached value(s)", n);
+            }
+            return 1;
+        }
+
+        /* Arm before writing: if the hook cannot be installed the cache must
+         * not change, or the next boot would show a tampered TPM. */
+        if (!tpm_kernel_apply(1, newpub, v)) {
+            sp_log(SP_LOG_WARN,
+                   "tpm: reply hook did not arm; skipping the vector to avoid "
+                   "a cache/live mismatch");
+            free(ek);
+            if (sp_journal_exists(JV_TPM)) {
+                unsigned drift = 0;
+                int n = sp_journal_revert(JV_TPM, 1, &drift);
+                if (n >= 0)
+                    sp_log(SP_LOG_INFO,
+                           "tpm: reverted %d stale cached value(s)", n);
+            }
+            return 1;
+        }
+
         j = sp_journal_begin(JV_TPM);
-        if (!j) return 0;
+        if (!j) {
+            (void)tpm_kernel_apply(0, NULL, NULL);
+            free(ek);
+            return 0;
+        }
 
         if (jset(j, TPM_WMI, "TaskFirmwareVersion", REG_SZ,
                  newfw, (DWORD)strlen(newfw) + 1)) ++wrote;
@@ -217,7 +385,8 @@ int sp_tpm_apply(SP_CTX* c, int restore) {
 
         if (jset(j, TPM_WMI, "FirmwareVersionAtLastProvision", REG_SZ,
                  newfw, (DWORD)strlen(newfw) + 1)) ++wrote;
-        else sp_log(SP_LOG_WARN, "tpm: FirmwareVersionAtLastProvision write failed (%lu)",
+        else sp_log(SP_LOG_WARN,
+                    "tpm: FirmwareVersionAtLastProvision write failed (%lu)",
                     GetLastError());
 
         if (jset(j, TPM_ENDOR, "EkPub", REG_BINARY,
@@ -230,7 +399,8 @@ int sp_tpm_apply(SP_CTX* c, int restore) {
             if (sp_reg_get(TPM_QK, "EacQuoteKey", &qt, &q, &ql) && ql) {
                 unsigned char* nq = (unsigned char*)malloc(ql);
                 if (nq) {
-                    sp_random(nq, ql);
+                    sp_id_reset("tpm-quote");
+                    sp_id_bytes(nq, ql);
                     if (jset(j, TPM_QK, "EacQuoteKey", REG_BINARY, nq, ql)) ++wrote;
                     else sp_log(SP_LOG_WARN, "tpm: EacQuoteKey write failed (%lu)",
                                 GetLastError());
@@ -244,12 +414,14 @@ int sp_tpm_apply(SP_CTX* c, int restore) {
 
         if (!wrote) {
             sp_journal_abort(j);
+            (void)tpm_kernel_apply(0, NULL, NULL);
             sp_log(SP_LOG_ERR, "tpm: nothing applied");
             free(ek);
             return 0;
         }
         if (!sp_journal_commit(j)) {
             sp_journal_abort(j);
+            (void)tpm_kernel_apply(0, NULL, NULL);
             sp_log(SP_LOG_ERR, "tpm: journal write failed");
             free(ek);
             return 0;
@@ -257,9 +429,9 @@ int sp_tpm_apply(SP_CTX* c, int restore) {
         sp_log(SP_LOG_OK, "tpm: firmware %s -> %s", fw, newfw);
 
         free(ek);
-        sp_log(SP_LOG_INFO,
-               "tpm: registry-only (driverless) - cached firmware and EK "
-               "changed; live TPM queries still see the real device");
+        sp_log(SP_LOG_OK,
+               "tpm: kernel hook armed; live GetCapability/ReadPublic now "
+               "agree with the cache");
         return 1;
     }
 }

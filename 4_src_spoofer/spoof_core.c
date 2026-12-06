@@ -12,11 +12,15 @@
 #include <devguid.h>
 #include <devpkey.h>
 #include <cfgmgr32.h>
+#include <tlhelp32.h>
+#include <wbemidl.h>
+#include <oleauto.h>
 
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "oleaut32.lib")
 
 /* ----------------------------------------------------------------------- */
 /* logging                                                                 */
@@ -62,6 +66,7 @@ const char* sp_vec_name(unsigned bit) {
     case VEC_TPM:      return "tpm";
     case VEC_EXTRA:    return "extra";
     case VEC_TRACES:   return "traces";
+    case VEC_GAMEIDS:  return "gameids";
     case VEC_HOSTNAME: return "hostname";
     case VEC_MACHINE_SID: return "machine-sid";
     default:           return "?";
@@ -106,9 +111,116 @@ uint32_t sp_rand32(void) {
     return v;
 }
 
+int sp_sha1_hex(const void* data, size_t len, char out[41]) {
+    static const char hex[] = "0123456789abcdef";
+    BCRYPT_ALG_HANDLE alg = NULL;
+    unsigned char digest[20];
+    int i, ok = 0;
+
+    if (!out) return 0;
+    out[0] = 0;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA1_ALGORITHM, NULL, 0) < 0)
+        return 0;
+    if (BCryptHash(alg, NULL, 0, (PUCHAR)data, (ULONG)len, digest,
+                   sizeof digest) >= 0) {
+        for (i = 0; i < 20; ++i) {
+            out[i * 2] = hex[digest[i] >> 4];
+            out[i * 2 + 1] = hex[digest[i] & 15];
+        }
+        out[40] = 0;
+        ok = 1;
+    }
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
+/* ---- stable identity stream ------------------------------------------- */
+/* Replacement values must survive apply -> restore -> apply and reboots: the
+ * anti-cheat server correlates HWID across sessions, so a fresh random identity
+ * per run is itself a signal.  One 128-bit seed is generated once and kept in
+ * the tool's data directory; every vector resets a stream from it, so the same
+ * real hardware always maps to the same fake identity.  Non-identity uses
+ * (service names, section names) keep using sp_rand32/sp_random above. */
+static uint64_t g_id_seed;
+static uint64_t g_id_state;
+static int      g_id_ready;
+static int      g_id_readonly;
+
+void sp_id_readonly(int on) { g_id_readonly = on; }
+
+uint64_t sp_id_seed(void) {
+    unsigned char b[16];
+    char* p;
+    void* d = NULL;
+    size_t n = 0;
+    if (g_id_ready) return g_id_seed;
+    g_id_ready = 1;
+    if (g_id_readonly) {
+        const char* pd = getenv("ProgramData");
+        char path[MAX_PATH * 2];
+        if (!pd || !pd[0]) pd = "C:\\ProgramData";
+        _snprintf_s(path, sizeof path, _TRUNCATE, "%s\\RRSpoof\\id.dat", pd);
+        p = _strdup(path);
+    } else {
+        p = sp_progdata_path("id.dat");
+    }
+    if (p && sp_file_read(p, &d, &n) && n >= 8) {
+        memcpy(b, d, 8);
+        free(d);
+    } else {
+        sp_random(b, sizeof b);
+        if (p && !g_id_readonly) sp_file_write(p, b, sizeof b);
+    }
+    free(p);
+    memcpy(&g_id_seed, b, 8);
+    if (!g_id_seed) g_id_seed = 0x9E3779B97F4A7C15ull;
+    g_id_state = g_id_seed;
+    return g_id_seed;
+}
+
+static uint64_t id_mix(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+void sp_id_reset_bytes(const void* key, size_t n) {
+    uint64_t h = 0x100000001B3ull ^ sp_id_seed();
+    const unsigned char* p = (const unsigned char*)key;
+    size_t i;
+    for (i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001B3ull; }
+    g_id_state = id_mix(h);
+    if (!g_id_state) g_id_state = 0x2545F4914F6CDD1Dull;
+}
+
+void sp_id_reset(const char* tag) {
+    sp_id_reset_bytes(tag, tag ? strlen(tag) : 0);
+}
+
+uint32_t sp_id32(void) {
+    uint64_t x;
+    if (!g_id_ready) (void)sp_id_seed();
+    if (!g_id_state) sp_id_reset("base");
+    x = g_id_state;
+    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+    g_id_state = x;
+    return (uint32_t)((x * 0x2545F4914F6CDD1Dull) >> 32);
+}
+
+void sp_id_bytes(void* out, size_t n) {
+    unsigned char* o = (unsigned char*)out;
+    size_t i;
+    uint32_t v = 0;
+    for (i = 0; i < n; ++i) {
+        if ((i & 3) == 0) v = sp_id32();
+        o[i] = (unsigned char)(v >> ((i & 3) * 8));
+    }
+}
+
 void sp_guid(char out[40]) {
     unsigned char b[16];
-    sp_random(b, sizeof b);
+    sp_id_bytes(b, sizeof b);
     b[6] = (unsigned char)((b[6] & 0x0F) | 0x40);   /* version 4 */
     b[8] = (unsigned char)((b[8] & 0x3F) | 0x80);   /* RFC 4122 variant */
     sprintf_s(out, 40, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
@@ -118,7 +230,7 @@ void sp_guid(char out[40]) {
 
 void sp_mac(char out[13]) {
     unsigned char b[6];
-    sp_random(b, sizeof b);
+    sp_id_bytes(b, sizeof b);
     b[0] = (unsigned char)((b[0] & 0xFC) | 0x02);   /* locally administered, unicast */
     sprintf_s(out, 13, "%02X%02X%02X%02X%02X%02X", b[0], b[1], b[2], b[3], b[4], b[5]);
 }
@@ -159,14 +271,36 @@ int sp_exists(const char* path) {
     return a != INVALID_FILE_ATTRIBUTES;
 }
 
-char* sp_progdata_path(const char* name) {
+char* sp_progdata_path_ex(const char* name, int create) {
     char dir[MAX_PATH], out[MAX_PATH * 2];
     const char* pd = getenv("ProgramData");
     if (!pd || !pd[0]) pd = "C:\\ProgramData";
     _snprintf_s(dir, sizeof dir, _TRUNCATE, "%s\\RRSpoof", pd);
-    CreateDirectoryA(dir, NULL);
+    if (create) CreateDirectoryA(dir, NULL);
     _snprintf_s(out, sizeof out, _TRUNCATE, "%s\\%s", dir, name);
     return _strdup(out);
+}
+
+char* sp_progdata_path(const char* name) {
+    return sp_progdata_path_ex(name, 1);
+}
+
+void sp_progdata_cleanup_empty(void) {
+    char dir[MAX_PATH];
+    const char* pd = getenv("ProgramData");
+    if (!pd || !pd[0]) pd = "C:\\ProgramData";
+    _snprintf_s(dir, sizeof dir, _TRUNCATE, "%s\\RRSpoof", pd);
+    RemoveDirectoryA(dir);
+}
+
+void sp_exe_dir(char* out, size_t cap) {
+    char exe[MAX_PATH] = "";
+    char* p;
+    DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
+    if (!n || n >= sizeof exe) { if (cap) out[0] = 0; return; }
+    p = strrchr(exe, '\\');
+    if (p) *p = 0;
+    strncpy_s(out, cap, exe, _TRUNCATE);
 }
 
 void sp_sleep_ms(unsigned ms) { Sleep(ms); }
@@ -220,33 +354,49 @@ void sp_rand_alnum(char* out, size_t cap, size_t n) {
     static const char cs[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     size_t i;
     if (n >= cap) n = cap - 1;
-    for (i = 0; i < n; ++i) out[i] = cs[sp_rand32() % (sizeof cs - 1)];
+    for (i = 0; i < n; ++i) out[i] = cs[sp_id32() % (sizeof cs - 1)];
     out[n] = 0;
 }
 
-void sp_mutate_serial(const char* src, char* out, size_t cap) {
+static void mutate_serial_key(const char* key, const char* src, char* out,
+                              size_t cap) {
     static const char up[] = "ABCDEFGHJKLMNPQRSTUVWXYZ";
     static const char lo[] = "abcdefghjkmnpqrstuvwxyz";
     static const char dg[] = "0123456789";
     size_t n = strlen(src), i;
     int spaced = strchr(src, ' ') != NULL;
     if (n >= cap) n = cap - 1;
+    /* Content key: a given real serial always maps to the same fake serial,
+     * regardless of enumeration order or how many times apply runs. */
+    sp_id_reset(key);
     if (spaced) {
         /* A placeholder ("To be filled by O.E.M.") has no serial structure:
          * a compact token of the same length reads like a real serial. */
         for (i = 0; i < n; ++i)
-            out[i] = up[sp_rand32() % (sizeof up - 1)];
+            out[i] = up[sp_id32() % (sizeof up - 1)];
         out[n] = 0;
         return;
     }
     for (i = 0; i < n; ++i) {
         unsigned char ch = (unsigned char)src[i];
-        if (ch >= 'A' && ch <= 'Z') out[i] = up[sp_rand32() % (sizeof up - 1)];
-        else if (ch >= 'a' && ch <= 'z') out[i] = lo[sp_rand32() % (sizeof lo - 1)];
-        else if (ch >= '0' && ch <= '9') out[i] = dg[sp_rand32() % (sizeof dg - 1)];
+        if (ch >= 'A' && ch <= 'Z') out[i] = up[sp_id32() % (sizeof up - 1)];
+        else if (ch >= 'a' && ch <= 'z') out[i] = lo[sp_id32() % (sizeof lo - 1)];
+        else if (ch >= '0' && ch <= '9') out[i] = dg[sp_id32() % (sizeof dg - 1)];
         else out[i] = (char)ch;
     }
     out[n] = 0;
+}
+
+void sp_mutate_serial(const char* src, char* out, size_t cap) {
+    mutate_serial_key(src, src, out, cap);
+}
+
+void sp_mutate_serial_tag(const char* src, const char* tag, char* out,
+                          size_t cap) {
+    char key[512];
+    _snprintf_s(key, sizeof key, _TRUNCATE, "%s\x01%s",
+                tag ? tag : "", src ? src : "");
+    mutate_serial_key(key, src ? src : "", out, cap);
 }
 
 /* Change digits, keep the brand letters, so a model string still looks like a
@@ -257,29 +407,32 @@ void sp_mutate_model(const char* src, char* out, size_t cap) {
     size_t n = strlen(src), i;
     int touched = 0;
     if (n >= cap) n = cap - 1;
+    sp_id_reset(src);
     memcpy(out, src, n);
     out[n] = 0;
     for (i = 0; i < n; ++i) {
         if (src[i] >= '0' && src[i] <= '9') {
-            out[i] = dg[sp_rand32() % (sizeof dg - 1)];
+            out[i] = dg[sp_id32() % (sizeof dg - 1)];
             touched = 1;
         }
     }
     if (!touched && n > 2) {
         for (i = n / 2; i < n; ++i) {
             if (src[i] >= 'A' && src[i] <= 'Z')
-                out[i] = up[sp_rand32() % (sizeof up - 1)];
+                out[i] = up[sp_id32() % (sizeof up - 1)];
             else if (src[i] >= 'a' && src[i] <= 'z')
-                out[i] = (char)(up[sp_rand32() % (sizeof up - 1)] + 32);
+                out[i] = (char)(up[sp_id32() % (sizeof up - 1)] + 32);
         }
     }
 }
 
 /* Keep a date a date: same MM/DD/YYYY shape, valid fields. */
 void sp_mutate_date(const char* src, char* out, size_t cap) {
-    unsigned mo = 1 + sp_rand32() % 12;
-    unsigned da = 1 + sp_rand32() % 28;
-    unsigned yr = 2019 + sp_rand32() % 6;
+    unsigned mo, da, yr;
+    sp_id_reset(src);
+    mo = 1 + sp_id32() % 12;
+    da = 1 + sp_id32() % 28;
+    yr = 2019 + sp_id32() % 6;
     if (strlen(src) == 10 && src[2] == '/' && src[5] == '/') {
         sprintf_s(out, cap, "%02u/%02u/%04u", mo, da, yr);
         return;
@@ -304,8 +457,9 @@ void sp_fit_model(const char* src, int gpu, char* out, size_t cap) {
     size_t slen = strlen(src), plen, i;
     if (slen == 0 || cap == 0) { if (cap) out[0] = 0; return; }
     if (slen >= cap) slen = cap - 1;
-    pick = gpu ? gpus[sp_rand32() % (sizeof gpus / sizeof gpus[0])]
-               : disks[sp_rand32() % (sizeof disks / sizeof disks[0])];
+    sp_id_reset(src);
+    pick = gpu ? gpus[sp_id32() % (sizeof gpus / sizeof gpus[0])]
+               : disks[sp_id32() % (sizeof disks / sizeof disks[0])];
     plen = strlen(pick);
     for (i = 0; i < slen; ++i) out[i] = i < plen ? pick[i] : ' ';
     out[slen] = 0;
@@ -500,7 +654,40 @@ static uint32_t fnv32(const void* p, size_t n) {
 static char* j_path(unsigned vector) {
     char name[32];
     _snprintf_s(name, sizeof name, _TRUNCATE, "vec_%02u.dat", vector);
+    return sp_progdata_path_ex(name, 0);
+}
+
+/* The only journal operation allowed to create %ProgramData%\RRSpoof. */
+static char* j_path_write(unsigned vector) {
+    char name[32];
+    _snprintf_s(name, sizeof name, _TRUNCATE, "vec_%02u.dat", vector);
     return sp_progdata_path(name);
+}
+
+/* Journals hold the real hardware values in their rollback records, so a
+ * plain file in %ProgramData% would let any scanner read the original serials
+ * next to the spoofed ones.  The payload is XORed with a keystream derived
+ * from the journal header (stamp/vector/count): self-contained, so a lost
+ * id.dat never makes a journal unreadable, and no real string is stored in
+ * cleartext.  This is obfuscation, not authentication - the header CRC still
+ * detects corruption. */
+#define J_OBF_MARK 0x0BF5C4D1u
+
+static void j_obf(unsigned char* p, size_t n, uint64_t key) {
+    uint64_t x = key ^ 0xA5A5A5A55A5A5A5Aull;
+    size_t i;
+    if (!x) x = 0x9E3779B97F4A7C15ull;
+    for (i = 0; i < n; ++i) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        p[i] ^= (unsigned char)(x >> 24);
+    }
+}
+
+static uint64_t j_obf_key(const J_HEAD* h) {
+    return h->stamp ^ ((uint64_t)h->vector << 32) ^
+           ((uint64_t)h->count << 16) ^ 0x5A17C0DEull;
 }
 
 static int j_add(sp_journal* j, unsigned kind, DWORD type, unsigned flags,
@@ -615,7 +802,9 @@ int sp_journal_commit(sp_journal* j) {
         p += sizeof(J_RHDR) + nl + r->oldlen + r->newlen;
     }
     h->crc = fnv32(buf + sizeof(J_HEAD), need - sizeof(J_HEAD));
-    path = j_path(j->vector);
+    h->reserved = J_OBF_MARK;
+    j_obf(buf + sizeof(J_HEAD), need - sizeof(J_HEAD), j_obf_key(h));
+    path = j_path_write(j->vector);
     ok = sp_file_write(path, buf, need);
     free(path);
     free(buf);
@@ -660,6 +849,8 @@ sp_journal* sp_journal_open(unsigned vector) {
     }
     free(path);
     h = (J_HEAD*)buf;
+    if (h->reserved == J_OBF_MARK)
+        j_obf(buf + sizeof(J_HEAD), n - sizeof(J_HEAD), j_obf_key(h));
     if (h->magic != SP_J_MAGIC || h->version != SP_J_VER ||
         h->crc != fnv32(buf + sizeof(J_HEAD), n - sizeof(J_HEAD)) ||
         h->count > 4096) {
@@ -999,32 +1190,293 @@ int sp_restart_device_by_key(const GUID* classGuid, const char* matchValue,
     return ok;
 }
 
-/* Ask WMI to rebuild its cache after a registry identity change.  The mssmbios
- * service keeps the SMBIOS blob under its Data key; stopping/starting the
- * service makes WMI providers re-read it on the next query. */
-int sp_refresh_wmi(void) {
-    SC_HANDLE scm, svc;
-    int ok = 0;
-    scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
-    if (!scm) return 0;
-    svc = OpenServiceA(scm, "mssmbios", SERVICE_STOP | SERVICE_START |
-                                          SERVICE_QUERY_STATUS);
-    if (svc) {
-        SERVICE_STATUS st;
-        if (ControlService(svc, SERVICE_CONTROL_STOP, &st)) {
-            int i;
-            for (i = 0; i < 50; ++i) {
-                if (!QueryServiceStatus(svc, &st)) break;
-                if (st.dwCurrentState == SERVICE_STOPPED) break;
-                Sleep(100);
-            }
-        }
-        if (StartServiceA(svc, 0, NULL) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING)
-            ok = 1;
-        CloseServiceHandle(svc);
+/* The cimwin32 providers live in WmiPrvSE and cache the SMBIOS identity for
+ * the lifetime of the host process.  Stopping mssmbios is not enough (and in
+ * registry-only mode would rebuild the cache from the real firmware), so the
+ * provider hosts are terminated instead; the next query starts fresh ones that
+ * read the rewritten registry. */
+static void enable_debug_privilege(void) {
+    HANDLE tok;
+    LUID luid;
+    TOKEN_PRIVILEGES tp;
+    if (!OpenProcessToken(GetCurrentProcess(),
+                          TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok))
+        return;
+    if (LookupPrivilegeValueA(NULL, SE_DEBUG_NAME, &luid)) {
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        AdjustTokenPrivileges(tok, FALSE, &tp, sizeof tp, NULL, NULL);
     }
-    CloseServiceHandle(scm);
+    CloseHandle(tok);
+}
+
+static int terminate_wmi_hosts(int* seen) {
+    HANDLE snap;
+    PROCESSENTRY32 pe;
+    int killed = 0;
+    *seen = 0;
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    pe.dwSize = sizeof pe;
+    if (Process32First(snap, &pe)) {
+        do {
+            HANDLE p;
+            if (_stricmp(pe.szExeFile, "WmiPrvSE.exe") != 0) continue;
+            ++*seen;
+            p = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
+            if (!p) continue;
+            if (TerminateProcess(p, 0)) ++killed;
+            CloseHandle(p);
+        } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return killed;
+}
+
+int sp_refresh_wmi(void) {
+    int seen = 0, killed;
+    enable_debug_privilege();
+    killed = terminate_wmi_hosts(&seen);
+    if (killed < 0) {
+        sp_log(SP_LOG_WARN, "wmi: process snapshot failed");
+        return 0;
+    }
+    if (killed != seen) {
+        sp_log(SP_LOG_WARN, "wmi: restarted %d of %d provider host(s)",
+               killed, seen);
+        return 0;
+    }
+    if (killed) {
+        sp_log(SP_LOG_OK, "wmi: restarted %d provider host(s)", killed);
+        Sleep(250);
+    } else {
+        sp_log(SP_LOG_INFO, "wmi: no provider host was running");
+    }
+    return 1;
+}
+
+/* ---- WMI identity readback -------------------------------------------- */
+
+static int wmi_get(IWbemServices* svc, const wchar_t* cls, const wchar_t* prop,
+                   char* out, DWORD cap) {
+    wchar_t wql[256];
+    BSTR lang, query;
+    IEnumWbemClassObject* en = NULL;
+    IWbemClassObject* obj = NULL;
+    VARIANT v;
+    ULONG got = 0;
+    HRESULT hr;
+    int ok = 0;
+
+    out[0] = 0;
+    _snwprintf_s(wql, sizeof wql / sizeof wql[0], _TRUNCATE,
+                 L"SELECT %ls FROM %ls", prop, cls);
+    lang = SysAllocString(L"WQL");
+    query = SysAllocString(wql);
+    if (!lang || !query) goto done;
+    hr = svc->lpVtbl->ExecQuery(svc, lang, query,
+                                WBEM_FLAG_FORWARD_ONLY |
+                                    WBEM_FLAG_RETURN_IMMEDIATELY,
+                                NULL, &en);
+    if (FAILED(hr) || !en) goto done;
+    hr = en->lpVtbl->Next(en, 5000, 1, &obj, &got);
+    if (hr != S_OK || got != 1 || !obj) goto done;
+    VariantInit(&v);
+    hr = obj->lpVtbl->Get(obj, prop, 0, &v, NULL, NULL);
+    if (FAILED(hr)) {
+        VariantClear(&v);
+        goto done;
+    }
+    if (v.vt == VT_BSTR) {
+        if (v.bstrVal)
+            WideCharToMultiByte(CP_UTF8, 0, v.bstrVal, -1, out, (int)cap,
+                                NULL, NULL);
+        ok = 1;
+    } else if (v.vt == VT_NULL || v.vt == VT_EMPTY) {
+        ok = 1;
+    } else if (SUCCEEDED(VariantChangeType(&v, &v, 0, VT_BSTR))) {
+        if (v.bstrVal)
+            WideCharToMultiByte(CP_UTF8, 0, v.bstrVal, -1, out, (int)cap,
+                                NULL, NULL);
+        ok = 1;
+    }
+    VariantClear(&v);
+done:
+    if (obj) obj->lpVtbl->Release(obj);
+    if (en) en->lpVtbl->Release(en);
+    if (query) SysFreeString(query);
+    if (lang) SysFreeString(lang);
     return ok;
+}
+
+int sp_wmi_get_str(const wchar_t* cls, const wchar_t* prop, char* out,
+                   DWORD cap) {
+    IWbemServices* svc = NULL;
+    IWbemLocator* loc = NULL;
+    BSTR ns = NULL;
+    HRESULT hr;
+    int inited = 0, ok = 0;
+
+    if (!out || !cap) return 0;
+    out[0] = 0;
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) inited = 1;
+    else if (hr != RPC_E_CHANGED_MODE) return 0;
+    hr = CoInitializeSecurity(NULL, -1, NULL, NULL, RPC_C_AUTHN_LEVEL_DEFAULT,
+                              RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE,
+                              NULL);
+    if (FAILED(hr) && hr != RPC_E_TOO_LATE) {
+        /* Keep going: an existing security descriptor is usable. */
+    }
+    hr = CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER,
+                          &IID_IWbemLocator, (void**)&loc);
+    if (FAILED(hr) || !loc) goto done;
+    ns = SysAllocString(L"ROOT\\CIMV2");
+    hr = loc->lpVtbl->ConnectServer(loc, ns, NULL, NULL, NULL, 0, NULL, NULL,
+                                    &svc);
+    if (FAILED(hr) || !svc) goto done;
+    ok = wmi_get(svc, cls, prop, out, cap);
+done:
+    if (svc) svc->lpVtbl->Release(svc);
+    if (loc) loc->lpVtbl->Release(loc);
+    if (ns) SysFreeString(ns);
+    if (inited) CoUninitialize();
+    return ok;
+}
+
+/* Cross-check the WMI view the game sees against the firmware identity the
+ * spoofer wrote.  A surviving original string here is a live HWID leak, and a
+ * provider that has not been restarted is the usual cause. */
+int sp_wmi_identity_mismatch(void) {
+    struct Q {
+        const wchar_t* cls;
+        const wchar_t* prop;
+        const char* want;
+        const char* label;
+    } q[11];
+    IWbemServices* svc = NULL;
+    IWbemLocator* loc = NULL;
+    BSTR ns = NULL;
+    SP_FW_ID id;
+    char product[64] = "";
+    HRESULT hr;
+    int inited = 0, bad = 0;
+    unsigned i, checked = 0;
+
+    memset(&id, 0, sizeof id);
+    if (!sp_smbios_read_id(&id)) {
+        sp_log(SP_LOG_INFO, "consistency: WMI check skipped (no firmware id)");
+        return 0;
+    }
+    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) inited = 1;
+    else if (hr != RPC_E_CHANGED_MODE) {
+        sp_log(SP_LOG_INFO, "consistency: WMI check skipped (COM init 0x%08lx)",
+               (unsigned long)hr);
+        return 0;
+    }
+    hr = CoInitializeSecurity(NULL, -1, NULL, NULL, RPC_C_AUTHN_LEVEL_DEFAULT,
+                              RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE,
+                              NULL);
+    if (FAILED(hr) && hr != RPC_E_TOO_LATE) {
+        sp_log(SP_LOG_INFO,
+               "consistency: WMI security init 0x%08lx (continuing)",
+               (unsigned long)hr);
+    }
+    hr = CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER,
+                          &IID_IWbemLocator, (void**)&loc);
+    if (FAILED(hr) || !loc) {
+        sp_log(SP_LOG_INFO, "consistency: WMI locator failed (0x%08lx)",
+               (unsigned long)hr);
+        goto done;
+    }
+    ns = SysAllocString(L"ROOT\\CIMV2");
+    hr = loc->lpVtbl->ConnectServer(loc, ns, NULL, NULL, NULL, 0, NULL, NULL,
+                                    &svc);
+    if (FAILED(hr) || !svc) {
+        sp_log(SP_LOG_INFO, "consistency: WMI connect failed (0x%08lx)",
+               (unsigned long)hr);
+        goto done;
+    }
+
+    q[0].cls = L"Win32_BIOS"; q[0].prop = L"Name";
+    q[0].want = id.bios_version; q[0].label = "Win32_BIOS.Name";
+    q[1].cls = L"Win32_BIOS"; q[1].prop = L"SMBIOSBIOSVersion";
+    q[1].want = id.bios_version; q[1].label = "Win32_BIOS.SMBIOSBIOSVersion";
+    q[2].cls = L"Win32_BIOS"; q[2].prop = L"SerialNumber";
+    /* Win32_BIOS.SerialNumber is the system serial (SMBIOS type 1 / the
+     * SystemSerialNumber registry mirror), not a field of type 0. */
+    q[2].want = id.sys_serial; q[2].label = "Win32_BIOS.SerialNumber";
+    q[3].cls = L"Win32_ComputerSystem"; q[3].prop = L"Model";
+    q[3].want = id.sys_product; q[3].label = "Win32_ComputerSystem.Model";
+    q[4].cls = L"Win32_ComputerSystem"; q[4].prop = L"Manufacturer";
+    q[4].want = id.sys_manufacturer; q[4].label = "Win32_ComputerSystem.Manufacturer";
+    q[5].cls = L"Win32_BaseBoard"; q[5].prop = L"Product";
+    q[5].want = id.board_product; q[5].label = "Win32_BaseBoard.Product";
+    q[6].cls = L"Win32_BaseBoard"; q[6].prop = L"SerialNumber";
+    q[6].want = id.board_serial; q[6].label = "Win32_BaseBoard.SerialNumber";
+    q[7].cls = L"Win32_ComputerSystemProduct"; q[7].prop = L"IdentifyingNumber";
+    q[7].want = id.sys_serial; q[7].label = "Win32_ComputerSystemProduct.IdentifyingNumber";
+    q[8].cls = L"Win32_ComputerSystemProduct"; q[8].prop = L"UUID";
+    q[8].want = id.uuid; q[8].label = "Win32_ComputerSystemProduct.UUID";
+    q[9].cls = L"Win32_ComputerSystemProduct"; q[9].prop = L"Name";
+    q[9].want = id.sys_product; q[9].label = "Win32_ComputerSystemProduct.Name";
+    /* Unity hashes this value into deviceUniqueIdentifier; ProductId is the
+     * registry source the winid vector rotates, so a stale provider here keeps
+     * the banned id alive even when every other vector applied. */
+    (void)sp_reg_get_str("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                         "ProductId", product, sizeof product);
+    q[10].cls = L"Win32_OperatingSystem"; q[10].prop = L"SerialNumber";
+    q[10].want = product; q[10].label = "Win32_OperatingSystem.SerialNumber";
+
+    for (i = 0; i < sizeof q / sizeof q[0]; ++i) {
+        char got[512];
+        if (!q[i].want || !q[i].want[0]) continue;
+        if (!wmi_get(svc, q[i].cls, q[i].prop, got, sizeof got)) {
+            sp_log(SP_LOG_INFO, "consistency: WMI %s unreadable", q[i].label);
+            continue;
+        }
+        ++checked;
+        if (_stricmp(got, q[i].want) != 0) {
+            sp_log(SP_LOG_WARN,
+                   "consistency: WMI %s=\"%s\" != firmware \"%s\"",
+                   q[i].label, got[0] ? got : "(empty)", q[i].want);
+            ++bad;
+        }
+    }
+    if (!bad && checked)
+        sp_log(SP_LOG_OK, "consistency: WMI identity matches firmware (%u field(s))",
+               checked);
+done:
+    if (svc) svc->lpVtbl->Release(svc);
+    if (loc) loc->lpVtbl->Release(loc);
+    if (ns) SysFreeString(ns);
+    if (inited) CoUninitialize();
+    return (int)bad;
+}
+
+int sp_game_running(void) {
+    static const char* names[] = {
+        "ROB RUN.exe", "RobRun.exe", "start_protected_game.exe"
+    };
+    PROCESSENTRY32 pe;
+    HANDLE snap;
+    unsigned i;
+    int found = 0;
+
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    pe.dwSize = sizeof pe;
+    if (Process32First(snap, &pe)) {
+        do {
+            for (i = 0; i < sizeof names / sizeof names[0]; ++i)
+                if (!_stricmp(pe.szExeFile, names[i])) { found = 1; break; }
+            if (found) break;
+        } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
 }
 
 int sp_admin_gate(const char* what) {
@@ -1179,6 +1631,22 @@ int sp_chan_stop(void) {
 
 int sp_chan_stat(SP_REP* rep, int timeout_ms) {
     return send_req(SP_OP_STAT, 0, 0, 0, 0, timeout_ms, rep);
+}
+
+/* Ask the resident image to retire a borrowed vehicle.  The service name is
+ * carried in the two 64-bit request words (at most 15 ASCII characters); the
+ * driver turns it into \Driver\<service> and \Registry\...\Services\<service>.
+ * This has to run before the service key is deleted: NtUnloadDriver resolves
+ * the driver object through that key. */
+int sp_chan_unload(const char* service, SP_REP* rep, int timeout_ms) {
+    uint64_t a = 0, b = 0;
+    size_t n;
+    if (!service) return 0;
+    n = strlen(service);
+    if (!n || n > 16) return 0;
+    memcpy(&a, service, n > 8 ? 8 : n);
+    if (n > 8) memcpy(&b, service + 8, n - 8);
+    return send_req(SP_OP_UNLOAD, 0, 0, a, b, timeout_ms, rep);
 }
 
 /* Reads the blob the driver mirrored on the last OP_STAT.  Returns its length,
