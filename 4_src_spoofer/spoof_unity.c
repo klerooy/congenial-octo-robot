@@ -181,6 +181,13 @@ int sp_unity_baseline_read(char out[41]) {
     return ok;
 }
 
+int sp_unity_baseline_clear(void) {
+    char path[MAX_PATH * 2];
+    if (!baseline_path(path, sizeof path, 0)) return 0;
+    if (!sp_exists(path)) return 1;
+    return DeleteFileA(path) != 0;
+}
+
 int sp_unity_id_unchanged(void) {
     char cur[41], base[41];
     if (!sp_unity_baseline_read(base)) return 0;   /* no baseline: unknown */

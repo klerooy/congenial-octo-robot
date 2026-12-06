@@ -103,6 +103,15 @@ static int marker_write(const char* text) {
     return ok;
 }
 
+/* Delete the marker after a seed rotation.  The next apply writes a fresh one
+ * that names the current (already spoofed) id as the old one. */
+int sp_gameids_marker_clear(void) {
+    char path[MAX_PATH * 2];
+    if (!marker_path(path, sizeof path)) return 0;
+    if (!sp_exists(path)) return 1;
+    return DeleteFileA(path) != 0;
+}
+
 /* In-memory round trip for `selftest`: proves the marker verify reads is the
  * one apply wrote, without touching %ProgramData%. */
 int sp_gameids_selftest(void) {

@@ -187,6 +187,45 @@ int sp_volume_apply(SP_CTX* c, int restore) {
         drive = rec.drive;
     }
 
+    /* Idempotency: if the boot sector already carries the serial recorded in
+     * the live journal, the write happened (a repeated apply after the journal
+     * guard was bypassed, or a retry after a partial cycle).  Rewriting would
+     * derive a new fake from the fake and leave the mounted volume pending for
+     * no gain.  Report the existing state and leave the journal alone. */
+    if (!c->dry_run) {
+        sp_journal* old = sp_journal_open(JV_VOLUME);
+        if (old) {
+            unsigned kind;
+            char* name;
+            DWORD type, oldlen, newlen;
+            unsigned char *oldv, *newv;
+            int absent;
+            while (sp_journal_next(old, &kind, &name, &type, &oldv, &oldlen,
+                                  &absent, &newv, &newlen)) {
+                VOL_REC prev;
+                if (kind != SP_JK_BLOB || newlen != sizeof prev) continue;
+                memcpy(&prev, newv, sizeof prev);
+                if (prev.drive != rec.drive) continue;
+                if (memcmp(rec.old8, prev.new8, 8) == 0) {
+                    sp_journal_close(old);
+                    sp_log(SP_LOG_OK,
+                           "volume %c: serial already %08lX on disk (journal "
+                           "present); nothing to write",
+                           rec.drive,
+                           (unsigned long)(prev.new_dword));
+                    return 1;
+                }
+                sp_journal_close(old);
+                sp_log(SP_LOG_ERR,
+                       "volume %c: a journal exists but the boot sector no "
+                       "longer carries its replacement; run `restore` first",
+                       rec.drive);
+                return 0;
+            }
+            sp_journal_close(old);
+        }
+    }
+
     {
         /* Key on the raw boot-sector serial, not the mounted one.  After a
          * restore the mounted serial is still the previous replacement until

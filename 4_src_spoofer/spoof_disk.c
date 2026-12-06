@@ -310,6 +310,10 @@ int sp_disk_apply(SP_CTX* c, int restore) {
         for (i = 0; i < c->disk.count; ++i) {
             SP_DISK_ID newid;
             make_replacement(&c->disk.rule[i].oldid, &newid);
+            /* PnP runs after disk and reuses this plan even in a dry run; a
+             * local copy alone would make the PnP dry run compare the model
+             * with itself and report "no match". */
+            c->disk.rule[i].newid = newid;
             sp_log(SP_LOG_INFO,
                    "disk %u: model \"%s\" -> \"%s\" (%s)",
                    i, c->disk.rule[i].oldid.model, newid.model,

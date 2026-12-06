@@ -14,8 +14,10 @@ void sp_engine_defaults(SP_CTX* c) {
      * the same values as the registry.  GPU stays opt-in because renaming the
      * adapter while the real PCI VendorId/DeviceId remain visible is a
      * mismatch; machine SID is not implemented.  TPM is skipped at apply time
-     * when the firmware exposes no TPM at all. */
-    c->vectors = VEC_ALL & ~VEC_MACHINE_SID & ~VEC_GPU;
+     * when the firmware exposes no TPM at all.  GPT and PnP are opt-in: both
+     * touch storage metadata that a failed write can make harder to recover
+     * than a registry value. */
+    c->vectors = VEC_ALL & ~VEC_MACHINE_SID & ~VEC_GPU & ~VEC_GPT & ~VEC_PNP;
     c->kernel = 1;
     c->no_driver = 0;
     /* Skip the ProcessorNameString mirror: it is the one vector the kernel
@@ -24,6 +26,10 @@ void sp_engine_defaults(SP_CTX* c) {
      * still means "skip the CPU mirror". */
     c->stealth = 1;
     c->volume[0] = 0;
+    /* Park is sticky: once `apply --park` has unloaded the image, every later
+     * process (autostart `cycle`, preflight, GUI) must expect no kernel hooks
+     * instead of trying to load or demand them.  --no-park clears the marker. */
+    c->park = sp_park_mode_get();
 }
 
 int sp_engine_scan(SP_CTX* c) {
@@ -45,6 +51,8 @@ int sp_engine_scan(SP_CTX* c) {
     if (c->vectors & VEC_GAMEIDS)
         sp_log(SP_LOG_INFO,
                "gameids: Sentry/Unity/EOS identity caches reset at apply time");
+    if (c->vectors & VEC_GPT) sp_gpt_residual_report();
+    if (c->vectors & VEC_PNP) sp_pnp_residual_report();
     if (c->vectors & VEC_HOSTNAME) {
         GetComputerNameA(host, &host_len);
         sp_log(SP_LOG_INFO, "hostname: \"%s\"", host[0] ? host : "(unknown)");
@@ -88,7 +96,9 @@ int sp_engine_apply(SP_CTX* c) {
             { VEC_VOLUME, JV_VOLUME, "volume" },
             { VEC_TPM, JV_TPM, "tpm" },
             { VEC_EXTRA, JV_EXTRA, "extra" },
-            { VEC_HOSTNAME, JV_HOSTNAME, "hostname" }
+            { VEC_HOSTNAME, JV_HOSTNAME, "hostname" },
+            { VEC_GPT, JV_GPT, "gpt" },
+            { VEC_PNP, JV_PNP, "pnp" }
         };
         unsigned i;
         for (i = 0; i < sizeof v / sizeof v[0]; ++i) {
@@ -104,6 +114,21 @@ int sp_engine_apply(SP_CTX* c) {
                 return 0;
             }
         }
+    }
+
+    /* --new-id drops the persistent seed (and the files naming the previous
+     * fake id) before anything is generated.  The guard above guarantees no
+     * journal needs those files to restore the real originals. */
+    if (c->new_id && !c->dry_run) {
+        if (!sp_id_rotate() || !sp_unity_baseline_clear() ||
+            !sp_gameids_marker_clear()) {
+            sp_log(SP_LOG_ERR,
+                   "apply: --new-id could not remove id.dat and the previous "
+                   "identity markers; refusing to reuse the burned seed");
+            return 0;
+        }
+        sp_log(SP_LOG_OK,
+               "apply: identity seed rotated; the next fake identity is new");
     }
 
     /* Record the Unity id before the driver loads or any hardware edit runs.
@@ -124,7 +149,7 @@ int sp_engine_apply(SP_CTX* c) {
     if (c->kernel && !c->dry_run) {
         char dir[MAX_PATH];
         sp_exe_dir(dir, sizeof dir);
-        if (!sp_driver_load(dir, c->verbose)) {
+        if (!sp_driver_load(dir, c->verbose, c->park)) {
             sp_log(SP_LOG_ERR,
                    "apply: --kernel requested but the kernel image did not load");
             return 0;
@@ -172,6 +197,10 @@ int sp_engine_apply(SP_CTX* c) {
     }
 
     if ((c->vectors & VEC_DISK) && !sp_disk_apply(c, 0)) ok = 0;
+    /* PnP reuses the replacement model sp_disk_apply just generated; running
+     * it before the disk vector would rewrite the bus description from a stale
+     * plan, so keep it here. */
+    if ((c->vectors & VEC_PNP) && !sp_pnp_apply(c, 0)) ok = 0;
     /* Firmware writes the mssmbios cache first; the BIOS mirror vector then
      * reads that cache and journals its own registry values.  This ordering is
      * what keeps the two views from fighting over the same strings. */
@@ -205,6 +234,7 @@ int sp_engine_apply(SP_CTX* c) {
     if (c->vectors & VEC_TPM) {
         if (!sp_tpm_apply(c, 0)) ok = 0;
     }
+    if ((c->vectors & VEC_GPT) && !sp_gpt_apply(c, 0)) ok = 0;
     if (c->vectors & VEC_EXTRA) {
         if (!sp_extra_apply(c, 0)) ok = 0;
     }
@@ -234,6 +264,29 @@ int sp_engine_apply(SP_CTX* c) {
                    "apply: %d registry/hardware mismatch(es) remain after the "
                    "kernel pass - do not launch the game",
                    mismatch);
+            ok = 0;
+        }
+    }
+
+    /* Park only after every vector and the consistency pass, while the hooks
+     * are still available.  The module disappears from PsLoadedModuleList, so
+     * EAC no longer has a staged image to name; the tradeoff is that the disk
+     * IOCTL and TPM replies become real again (the registry/on-disk values
+     * stay spoofed). */
+    if (c->park && !c->dry_run) {
+        if (sp_driver_park()) {
+            sp_log(SP_LOG_OK,
+                   "apply: kernel image parked - no staged module remains; disk "
+                   "IOCTL/TPM replies are real at launch (volume serial and "
+                   "registry stay spoofed)");
+        } else {
+            sp_log(SP_LOG_ERR,
+                   "apply: park failed - the staged image is still mapped; use %s "
+                   "before launching the game",
+                   sp_fast_startup()
+                       ? "Restart (Fast Startup preserves the kernel across "
+                         "Shutdown)"
+                       : "a reboot");
             ok = 0;
         }
     }
@@ -301,7 +354,9 @@ static const SP_VEC_ROW g_vec_rows[] = {
     { VEC_EXTRA,    JV_EXTRA,    "extra",         sp_extra_verify    },
     { VEC_TRACES,   JV_TRACES,   "traces",        sp_traces_verify   },
     { VEC_GAMEIDS,  0,           "gameids",       sp_gameids_verify  },
-    { VEC_HOSTNAME, JV_HOSTNAME, "hostname",      sp_hostname_verify }
+    { VEC_HOSTNAME, JV_HOSTNAME, "hostname",      sp_hostname_verify },
+    { VEC_GPT,      JV_GPT,      "gpt",           sp_gpt_verify      },
+    { VEC_PNP,      JV_PNP,      "pnp",           sp_pnp_verify      }
 };
 
 /* Returns 1 only when every selected vector has a journal and the journal
@@ -425,13 +480,15 @@ void sp_engine_audit_ids(void) {
         sp_log(SP_LOG_INFO, "  hostname     = %s", host);
     sp_log(SP_LOG_INFO,
            "  journals     = disk=%d firmware=%d biosreg=%d nic=%d gpu=%d "
-           "monitor=%d winid=%d volume=%d tpm=%d extra=%d hostname=%d",
+           "monitor=%d winid=%d volume=%d tpm=%d extra=%d hostname=%d "
+           "gpt=%d pnp=%d",
            sp_journal_exists(JV_DISK), sp_journal_exists(JV_SMBIOS),
            sp_journal_exists(JV_BIOSREG), sp_journal_exists(JV_NIC),
            sp_journal_exists(JV_GPU), sp_journal_exists(JV_MONITOR),
            sp_journal_exists(JV_WINID), sp_journal_exists(JV_VOLUME),
            sp_journal_exists(JV_TPM), sp_journal_exists(JV_EXTRA),
-           sp_journal_exists(JV_HOSTNAME));
+           sp_journal_exists(JV_HOSTNAME), sp_journal_exists(JV_GPT),
+           sp_journal_exists(JV_PNP));
 }
 
 /* Read-only report of the identifiers a driverless build cannot change.  The
@@ -442,6 +499,8 @@ void sp_engine_residual_report(SP_CTX* c) {
     sp_log(SP_LOG_INFO, "residual: identifiers that remain hardware-derived");
     if (c->vectors & VEC_FIRMWARE) (void)sp_smbios_residual_report();
     if (c->vectors & VEC_DISK)     (void)sp_disk_residual_report();
+    if (c->vectors & VEC_GPT)      (void)sp_gpt_residual_report();
+    if (c->vectors & VEC_PNP)      (void)sp_pnp_residual_report();
     if (c->vectors & VEC_EXTRA)    (void)sp_cpu_residual_report();
     if (c->vectors & VEC_GPU)      (void)sp_gpu_residual_report();
     sp_log(SP_LOG_INFO, "residual: report complete (read-only)");
@@ -570,11 +629,52 @@ int sp_engine_preflight(SP_CTX* c) {
             ++bad;
         }
     }
+    {
+        /* Our own image is staged from the same %TEMP%\~XXXXXXXX.sys path, so
+         * an EAC module scan names it exactly like a vehicle.  Park mode exists
+         * to remove it; an image loaded by mistake must not reach launch. */
+        char self[64];
+        if (sp_resident_self(self, sizeof self) && !c->allow_resident) {
+            sp_log(SP_LOG_ERR,
+                   "preflight: staged kernel module %s is still mapped - run "
+                   "`park` (or %s) before launching the game; "
+                   "--allow-resident overrides this for a diagnostic", self,
+                   sp_fast_startup()
+                       ? "Restart, not Shutdown: Fast Startup keeps the old "
+                         "kernel session"
+                       : "reboot");
+            ++bad;
+        }
+    }
+    {
+        /* A loaded Sandboxie/debug/ring0 driver is a separate ban vector from the
+         * spoofed ids: EAC scans the module list and names it, and a filter
+         * driver such as SbieDrv does not appear in EnumDeviceDrivers.  Report
+         * but do not fail: some listed drivers are another anti-cheat, not a
+         * cheat, and only the operator can decide whether to stop it. */
+        int conflicts = sp_driver_conflict_report();
+        if (conflicts)
+            sp_log(SP_LOG_WARN,
+                   "preflight: %d known-conflict kernel driver(s) are active - "
+                   "stop or uninstall them before launching the game",
+                   conflicts);
+    }
     if (!sp_is_admin()) {
         sp_log(SP_LOG_ERR, "preflight: not elevated - registry checks are incomplete");
         ++bad;
     }
-    if (c->kernel) {
+    if (c->park) {
+        if (sp_driver_ready()) {
+            sp_log(SP_LOG_ERR,
+                   "preflight: --park requested but the kernel image still "
+                   "answers; run `park` before launching the game");
+            ++bad;
+        } else {
+            sp_log(SP_LOG_INFO,
+                   "preflight: park mode - no kernel hooks; disk IOCTL and TPM "
+                   "replies are real, registry and volume serial stay spoofed");
+        }
+    } else if (c->kernel) {
         SP_REP rep;
         memset(&rep, 0, sizeof rep);
         if (!sp_driver_ready()) {
@@ -628,18 +728,30 @@ int sp_engine_preflight(SP_CTX* c) {
     {
         int mismatch = sp_engine_consistency_report(c);
         if (mismatch) {
-            sp_log(SP_LOG_ERR,
-                   "preflight: %d registry/hardware mismatch(es) - EAC reads these "
-                   "as tampering; run `heal` before launching",
-                   mismatch);
-            bad += mismatch;
+            if (c->park) {
+                /* Park mode is an explicit trade: the module is gone, so the
+                 * disk descriptor and TPM cannot be rewritten live.  The
+                 * registry and the on-disk serial still carry the fake id. */
+                sp_log(SP_LOG_WARN,
+                       "preflight: %d registry/hardware mismatch(es) remain - "
+                       "park mode cannot rewrite live disk/TPM replies; EAC may "
+                       "read them as tampering", mismatch);
+            } else {
+                sp_log(SP_LOG_ERR,
+                       "preflight: %d registry/hardware mismatch(es) - EAC reads "
+                       "these as tampering; run `heal` before launching",
+                       mismatch);
+                bad += mismatch;
+            }
         }
     }
     if (bad) {
         sp_log(SP_LOG_ERR, "preflight: NOT READY (%d problem(s)) - do not launch the game", bad);
         return 0;
     }
-    sp_log(SP_LOG_OK, "preflight: READY - every selected vector matches its journal");
+    sp_log(SP_LOG_OK,
+           "preflight: READY - every selected vector matches its journal%s",
+           c->park ? " (parked; live disk/TPM replies are real)" : "");
     return 1;
 }
 
@@ -668,8 +780,9 @@ int sp_engine_heal(SP_CTX* c) {
             { JV_TPM, "tpm" }, { JV_VOLUME, "volume" }, { JV_WINID, "winid" },
             { JV_MONITOR, "monitor" }, { JV_NIC, "nic" },
             { JV_HOSTNAME, "hostname" }, { JV_EXTRA, "extra" },
-            { JV_GPU, "gpu" }, { JV_SMBIOS, "firmware" },
-            { JV_BIOSREG, "bios-registry" }, { JV_DISK, "disk" }
+            { JV_GPU, "gpu" }, { JV_GPT, "gpt" }, { JV_PNP, "pnp" },
+            { JV_SMBIOS, "firmware" }, { JV_BIOSREG, "bios-registry" },
+            { JV_DISK, "disk" }
         };
         unsigned i;
         for (i = 0; i < sizeof rows / sizeof rows[0]; ++i)
@@ -692,6 +805,8 @@ int sp_engine_heal(SP_CTX* c) {
         if (sp_journal_exists(JV_HOSTNAME) && !sp_hostname_apply(c, 1)) bad = 1;
         if (sp_journal_exists(JV_EXTRA) && !sp_extra_apply(c, 1)) bad = 1;
         if (sp_journal_exists(JV_GPU) && !sp_gpu_apply(c, 1)) bad = 1;
+        if (sp_journal_exists(JV_GPT) && !sp_gpt_apply(c, 1)) bad = 1;
+        if (sp_journal_exists(JV_PNP) && !sp_pnp_apply(c, 1)) bad = 1;
         c->force = saved_force;
         if (bad)
             sp_log(SP_LOG_WARN,
@@ -757,7 +872,8 @@ int sp_engine_restore(SP_CTX* c) {
         { JV_GPU, "gpu" }, { JV_MONITOR, "monitor" },
         { JV_WINID, "winid" }, { JV_VOLUME, "volume" },
         { JV_TPM, "tpm" }, { JV_EXTRA, "extra" },
-        { JV_HOSTNAME, "hostname" }
+        { JV_HOSTNAME, "hostname" }, { JV_GPT, "gpt" },
+        { JV_PNP, "pnp" }
     };
     unsigned i, pending = 0;
     c->errors = 0;
@@ -815,6 +931,8 @@ int sp_engine_restore(SP_CTX* c) {
         if (sp_journal_exists(JV_NIC) && !sp_nic_apply(c, 1)) ++bad;
         if (sp_journal_exists(JV_BIOSREG) && !sp_biosreg_apply(c, 1)) ++bad;
         if (sp_journal_exists(JV_SMBIOS) && !sp_smbios_apply(c, 1)) ++bad;
+        if (sp_journal_exists(JV_PNP) && !sp_pnp_apply(c, 1)) ++bad;
+        if (sp_journal_exists(JV_GPT) && !sp_gpt_apply(c, 1)) ++bad;
         if (sp_journal_exists(JV_DISK) && !sp_disk_apply(c, 1)) ++bad;
         if (bad) {
             sp_log(SP_LOG_ERR, "restore: %d vector(s) failed; journal(s) kept", bad);
@@ -822,6 +940,67 @@ int sp_engine_restore(SP_CTX* c) {
         }
     }
     sp_log(SP_LOG_OK, "restore: done");
+    return 1;
+}
+
+/* Drop the persistent fake-identity seed and the files that record the id it
+ * produced.  This is the one-way half of a fresh start: journals hold the real
+ * originals, so they must all be settled first, otherwise a later restore would
+ * bring back the burned identity's hardware values. */
+int sp_engine_rotate(SP_CTX* c) {
+    static const struct { unsigned jv; const char* name; } rows[] = {
+        { JV_DISK, "disk" }, { JV_SMBIOS, "firmware" },
+        { JV_BIOSREG, "bios-registry" }, { JV_NIC, "nic" },
+        { JV_GPU, "gpu" }, { JV_MONITOR, "monitor" },
+        { JV_WINID, "winid" }, { JV_VOLUME, "volume" },
+        { JV_TPM, "tpm" }, { JV_EXTRA, "extra" },
+        { JV_HOSTNAME, "hostname" }, { JV_GPT, "gpt" },
+        { JV_PNP, "pnp" }
+    };
+    unsigned i;
+    int active = 0;
+
+    c->errors = 0;
+    if (!sp_is_admin() && !c->dry_run) {
+        sp_log(SP_LOG_ERR, "rotate: run this from an elevated prompt");
+        return 0;
+    }
+    for (i = 0; i < sizeof rows / sizeof rows[0]; ++i) {
+        if (!sp_journal_exists(rows[i].jv)) continue;
+        sp_log(SP_LOG_ERR,
+               "rotate: the %s journal is active; run `restore` first so the "
+               "real originals are back before the seed changes", rows[i].name);
+        active = 1;
+    }
+    if (active) return 0;
+    if (c->dry_run) {
+        sp_log(SP_LOG_INFO,
+               "rotate: would delete id.dat, the Unity baseline and the gameids "
+               "marker (dry run)");
+        return 1;
+    }
+    if (!sp_id_rotate()) {
+        sp_log(SP_LOG_ERR, "rotate: cannot delete id.dat");
+        return 0;
+    }
+    if (!sp_unity_baseline_clear()) {
+        sp_log(SP_LOG_ERR, "rotate: cannot delete the Unity id baseline");
+        return 0;
+    }
+    if (!sp_gameids_marker_clear()) {
+        sp_log(SP_LOG_ERR, "rotate: cannot delete the gameids marker");
+        return 0;
+    }
+    /* The channel name is only live while an image is mapped.  With no image,
+     * drop it so the next load starts from a clean negotiated suffix. */
+    {
+        char self[64];
+        if (!sp_driver_ready() && !sp_resident_self(self, sizeof self))
+            sp_chan_clear();
+    }
+    sp_log(SP_LOG_OK,
+           "rotate: seed and prior-id files removed; the next apply generates a "
+           "new machine-wide identity");
     return 1;
 }
 
@@ -871,6 +1050,14 @@ int sp_engine_selftest(void) {
         ok = 0;
     } else {
         sp_log(SP_LOG_OK, "unity baseline: obfuscated roundtrip ok");
+    }
+    if (!sp_gpt_selftest()) ok = 0;
+    if (!sp_pnp_selftest()) ok = 0;
+    if (!sp_reg_selftest()) {
+        sp_log(SP_LOG_ERR, "reg selftest: REG_SZ is not UTF-16LE");
+        ok = 0;
+    } else {
+        sp_log(SP_LOG_OK, "reg selftest: REG_SZ is UTF-16LE");
     }
 
     sp_log(SP_LOG_INFO, "selftest: journal roundtrip");

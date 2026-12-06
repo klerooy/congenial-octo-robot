@@ -45,6 +45,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <psapi.h>
 
 #define RTC_DEVICE   "\\\\.\\RTCore64"
@@ -156,6 +157,11 @@ static HANDLE g_wn   = INVALID_HANDLE_VALUE;
 static HANDLE g_rtc  = INVALID_HANDLE_VALUE;
 static HANDLE g_pskd = INVALID_HANDLE_VALUE;
 static int    g_ready_cached;
+/* Set when this process started the kernel image.  `park` hands the unload to a
+ * child process in that case: unloading from the process that loaded the image
+ * has been observed to return STATUS_SUCCESS while the image stays in
+ * PsLoadedModuleList, and the same request from a fresh process completes. */
+static int    g_loaded_here;
 
 /* Random per-load service names.  A fixed name ("rrspdrv", "rtvuln") is a
  * static signature an anti-cheat can blacklist, and the key can stay visible
@@ -452,9 +458,74 @@ int sp_resident_vehicle(char* name, DWORD cap) {
     return found;
 }
 
+/* 1 when any module in PsLoadedModuleList is mapped from a staging path
+ * (`%TEMP%\~XXXXXXXX.sys`).  This covers our own image as well as a BYOVD
+ * vehicle: EAC names the module and refuses to start while it is present. */
+int sp_resident_self(char* name, DWORD cap) {
+    typedef long (__stdcall *NTQSI)(unsigned long, void*, unsigned long,
+                                    unsigned long*);
+    HMODULE nt;
+    NTQSI qsi;
+    void* buf = NULL;
+    unsigned long size = 1u << 20, st = 0xC0000001u;
+    char tmp[MAX_PATH] = "";
+    int found = 0;
+
+    if (name && cap) name[0] = 0;
+    if (!GetTempPathA(MAX_PATH, tmp)) return 0;
+    nt = GetModuleHandleA("ntdll.dll");
+    if (!nt) nt = LoadLibraryA("ntdll.dll");
+    qsi = nt ? (NTQSI)(void*)GetProcAddress(nt, "NtQuerySystemInformation") : NULL;
+    if (!qsi) return 0;
+    {
+        unsigned tries;
+        for (tries = 0; tries < 8; ++tries) {
+            buf = malloc(size);
+            if (!buf) break;
+            st = (unsigned long)qsi(11 /* SystemModuleInformation */, buf,
+                                    size, &size);
+            if (st != 0xC0000004u) break;
+            free(buf);
+            buf = NULL;
+        }
+    }
+    if (buf && st == 0) {
+        SP_SYS_MODS* m = (SP_SYS_MODS*)buf;
+        unsigned long i;
+        for (i = 0; i < m->Count; ++i) {
+            const char* path = (const char*)m->Mod[i].FullPath;
+            const char* base;
+            if (strncmp(path, "\\??\\", 4) == 0) path += 4;
+            base = strrchr(path, '\\');
+            base = base ? base + 1 : path;
+            if (base[0] != '~') continue;
+            if (_strnicmp(path, tmp, strlen(tmp)) != 0) continue;
+            if (name && cap) _snprintf_s(name, cap, _TRUNCATE, "%s", base);
+            found = 1;
+            break;
+        }
+    }
+    free(buf);
+    return found;
+}
+
+/* `~XXXXXXXX.sys`: the staging name this loader uses for both its own image
+ * and every borrowed vehicle.  Only files with this exact shape are eligible
+ * for the stale-stage sweep; anything else in %TEMP% is left alone. */
+static int is_stage_name(const char* name) {
+    unsigned i;
+    if (!name || name[0] != '~' || strlen(name) != 12) return 0;
+    if (_stricmp(name + 9, ".sys") != 0) return 0;
+    for (i = 1; i < 9; ++i)
+        if (!isxdigit((unsigned char)name[i])) return 0;
+    return 1;
+}
+
 /* Delete staged `%TEMP%\~XXXXXXXX.sys` files left by an earlier run once their
- * image is gone.  A staged file that is still mapped cannot be deleted and is
- * reported instead. */
+ * image is gone.  A file that is byte-identical to a shipped image is always
+ * swept; any other file with our exact staging name is swept only when it is
+ * no longer mapped (DeleteFile fails on a loaded image).  A staged file that is
+ * still mapped cannot be deleted and is reported instead. */
 static void cleanup_stale_stages(const char* exe_dir, int verbose) {
     unsigned char* img[4] = { NULL, NULL, NULL, NULL };
     size_t len[4] = { 0, 0, 0, 0 };
@@ -479,7 +550,6 @@ static void cleanup_stale_stages(const char* exe_dir, int verbose) {
         vehicle_bytes(src, &img[n], &len[n]);
         if (img[n] && len[n]) ++n;
     }
-    if (!n) return;
     if (!GetTempPathA(MAX_PATH, tmp)) {
         for (i = 0; i < n; ++i) free(img[i]);
         return;
@@ -491,16 +561,20 @@ static void cleanup_stale_stages(const char* exe_dir, int verbose) {
             char file[MAX_PATH];
             unsigned char* fb = NULL;
             size_t fn = 0;
+            int by_bytes = 0, by_name;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            by_name = is_stage_name(fd.cFileName);
+            if (!by_name && !n) continue;
             _snprintf_s(file, sizeof file, _TRUNCATE, "%s%s", tmp, fd.cFileName);
-            if (!sp_file_read(file, (void**)&fb, &fn) || !fn) {
-                free(fb);
-                continue;
+            if (sp_file_read(file, (void**)&fb, &fn) && fn) {
+                for (i = 0; i < n; ++i)
+                    if (fn == len[i] && memcmp(fb, img[i], fn) == 0) {
+                        by_bytes = 1;
+                        break;
+                    }
             }
-            for (i = 0; i < n; ++i)
-                if (fn == len[i] && memcmp(fb, img[i], fn) == 0) break;
             free(fb);
-            if (i == n) continue;
+            if (!by_bytes && !by_name) continue;
             if (DeleteFileA(file)) {
                 if (verbose)
                     sp_log(SP_LOG_INFO, "driver: removed stale stage %s",
@@ -508,12 +582,152 @@ static void cleanup_stale_stages(const char* exe_dir, int verbose) {
             } else {
                 sp_log(SP_LOG_WARN,
                        "driver: stale stage %s is still mapped by a resident "
-                       "image; reboot to remove it", fd.cFileName);
+                       "image; restart (not shutdown) to remove it",
+                       fd.cFileName);
             }
         } while (FindNextFileA(h, &fd));
         FindClose(h);
     }
     for (i = 0; i < n; ++i) free(img[i]);
+}
+
+/* ---- known conflict drivers ------------------------------------------- */
+/* A kernel anti-cheat refuses or flags a launch when a known debug, sandbox or
+ * ring0-access driver is present.  This scan is read-only and advisory: it
+ * names the service and its state so the operator can stop it before the game
+ * starts.  sp_resident_self already covers %TEMP%\~XXXXXXXX.sys modules; the
+ * service scan also reaches filter drivers such as Sandboxie, which do not
+ * appear in EnumDeviceDrivers. */
+typedef struct { const char* prefix; const char* note; } SP_DRV_RULE;
+
+static const SP_DRV_RULE g_drv_rules[] = {
+    { "SbieDrv", "Sandboxie kernel filter" },
+    { "Sandboxie", "Sandboxie driver" },
+    { "WinDivert", "WinDivert packet redirect driver" },
+    { "RTCore64", "MSI Afterburner / RTSS ring0 driver" },
+    { "dbk", "Cheat Engine debug driver" },
+    { "kdmapper", "kernel manual mapper" },
+    { "PSKD", "BYOVD loader stage" },
+    { "iqvw64e", "Intel diagnostic BYOVD" },
+    { "cpuz", "CPU-Z ring0 driver" },
+    { "AsrDrv", "ASRock ring0 driver" },
+    { "WinIo", "WinIo port I/O driver" },
+    { "gdrv", "Gigabyte ring0 driver" },
+    { "EneIo", "ENE ring0 driver" },
+    { "EneTechIo", "ENE ring0 driver" },
+    { "GLCKIo", "ASUS GLCK ring0 driver" },
+    { "HwRwDrv", "hardware read/write driver" },
+    { "ThrottleStop", "ThrottleStop driver" },
+    { "KProcessHacker", "process manipulation driver" },
+    { "PROCEXP", "Process Explorer driver" },
+    { "PCHunter", "PCHunter driver" },
+    { "WinRing0", "WinRing0 ring0 driver" },
+    { "inpout", "InpOut port I/O driver" },
+    { "gmer", "GMER rootkit scanner driver" },
+    { "msio", "MSI Afterburner I/O driver" },
+    { "SpeedFan", "SpeedFan driver" },
+    { "vbox", "VirtualBox guest driver" },
+    { "vmci", "VMware guest driver" },
+    { "vmhgfs", "VMware guest driver" },
+    { "vmmouse", "VMware guest driver" },
+    { "vgk", "Riot Vanguard anti-cheat" },
+    { NULL, NULL }
+};
+
+static const char* drv_rule_note(const char* name) {
+    unsigned i;
+    for (i = 0; g_drv_rules[i].prefix; ++i) {
+        size_t n = strlen(g_drv_rules[i].prefix);
+        if (_strnicmp(name, g_drv_rules[i].prefix, n) == 0) return g_drv_rules[i].note;
+    }
+    return NULL;
+}
+
+static int drv_unusual_path(const char* path) {
+    static const char* bad[] = { "\\temp\\", "\\users\\", "\\appdata\\",
+                                 "\\downloads\\", "\\desktop\\" };
+    char low[512];
+    unsigned i;
+    if (!path || !path[0]) return 0;
+    _snprintf_s(low, sizeof low, _TRUNCATE, "%s", path);
+    _strlwr_s(low, sizeof low);
+    for (i = 0; i < sizeof bad / sizeof bad[0]; ++i)
+        if (strstr(low, bad[i])) return 1;
+    return 0;
+}
+
+/* Scan the service keys for a running known-conflict driver or a kernel service
+ * whose image sits in a user-writable staging directory.  Returns the number of
+ * active findings; installed-but-stopped drivers are reported as information. */
+int sp_driver_conflict_report(void) {
+    char** svcs = NULL;
+    unsigned n = 0, i, active = 0, idle = 0;
+    SC_HANDLE scm;
+
+    if (!sp_reg_enum_subkeys("SYSTEM\\CurrentControlSet\\Services", &svcs, &n))
+        return 0;
+    scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
+    for (i = 0; i < n; ++i) {
+        char key[512], img[512] = "";
+        DWORD type = 0, start = 0, state = 0;
+        const char* note;
+        int unusual;
+        _snprintf_s(key, sizeof key, _TRUNCATE,
+                    "SYSTEM\\CurrentControlSet\\Services\\%s", svcs[i]);
+        if (!sp_reg_get_dword(key, "Type", &type) ||
+            !(type & (SERVICE_KERNEL_DRIVER | SERVICE_FILE_SYSTEM_DRIVER |
+                      SERVICE_RECOGNIZER_DRIVER)))
+            continue;
+        if (!sp_reg_get_dword(key, "Start", &start) || start == SERVICE_DISABLED)
+            continue;
+        (void)sp_reg_get_str(key, "ImagePath", img, sizeof img);
+        note = drv_rule_note(svcs[i]);
+        unusual = drv_unusual_path(img);
+        if (!note && !unusual) continue;
+        if (scm) {
+            SC_HANDLE h = OpenServiceA(scm, svcs[i], SERVICE_QUERY_STATUS);
+            if (h) {
+                SERVICE_STATUS_PROCESS ssp;
+                DWORD got = 0;
+                if (QueryServiceStatusEx(h, SC_STATUS_PROCESS_INFO,
+                                         (LPBYTE)&ssp, sizeof ssp, &got))
+                    state = ssp.dwCurrentState;
+                CloseServiceHandle(h);
+            }
+        }
+        if (state == SERVICE_RUNNING) {
+            sp_log(SP_LOG_WARN, "drivers: RUNNING %s - %s%s%s%s", svcs[i],
+                   note ? note : "unusual install path",
+                   img[0] ? " [" : "", img[0] ? img : "", img[0] ? "]" : "");
+            ++active;
+        } else if (unusual) {
+            sp_log(SP_LOG_WARN,
+                   "drivers: %s is installed at an unusual path%s%s%s - "
+                   "remove the service before launching", svcs[i],
+                   img[0] ? " [" : "", img[0] ? img : "", img[0] ? "]" : "");
+            ++active;
+        } else if (state == 0) {
+            sp_log(SP_LOG_WARN,
+                   "drivers: %s state is unreadable (run elevated) - %s%s%s%s",
+                   svcs[i], note ? note : "known conflict driver",
+                   img[0] ? " [" : "", img[0] ? img : "", img[0] ? "]" : "");
+            ++active;
+        } else {
+            sp_log(SP_LOG_INFO,
+                   "drivers: %s installed but not running - %s%s%s%s",
+                   svcs[i], note ? note : "unusual install path",
+                   img[0] ? " [" : "", img[0] ? img : "", img[0] ? "]" : "");
+            ++idle;
+        }
+    }
+    if (scm) CloseServiceHandle(scm);
+    sp_reg_free_list(svcs, n);
+    if (!active && !idle)
+        sp_log(SP_LOG_OK, "drivers: no staged or known-conflict kernel driver");
+    else if (!active)
+        sp_log(SP_LOG_INFO, "drivers: %u known driver(s) installed but not running",
+               idle);
+    return (int)active;
 }
 
 /* Find a named PE section in a file and return its RVA and virtual size. */
@@ -835,6 +1049,35 @@ static void svc_repoint(const char* name) {
     svc_repoint_raw(name);
 }
 
+/* Delete `kbd*` keys that a failed park left behind.  Such a key survives the
+ * reboot that clears its image, but it still names a %TEMP% file, and the
+ * service scan reports it as a driver installed outside the drivers directory
+ * (the same record EAC enumerates).  Only called once no staged module is
+ * mapped, so every parked key at that point belongs to an earlier boot. */
+static int svc_sweep_stale_parked(int verbose) {
+    char** names = NULL;
+    unsigned count = 0, i, n = 0;
+    if (!sp_reg_enum_subkeys("SYSTEM\\CurrentControlSet\\Services", &names,
+                             &count))
+        return 0;
+    for (i = 0; i < count; ++i) {
+        char key[512];
+        DWORD park = 0;
+        if (strncmp(names[i], "kbd", 3) != 0) continue;
+        _snprintf_s(key, sizeof key, _TRUNCATE,
+                    "SYSTEM\\CurrentControlSet\\Services\\%s", names[i]);
+        if (!sp_reg_get_dword(key, "Park", &park) || park != 1) continue;
+        svc_stop_delete(names[i]);
+        ++n;
+    }
+    sp_reg_free_list(names, count);
+    if (n && verbose)
+        sp_log(SP_LOG_INFO,
+               "driver: removed %u stale park service key(s) from an earlier "
+               "boot", n);
+    return (int)n;
+}
+
 /* Remove a staged file.  A loaded kernel image may hold the file open until it
  * is stopped, so fall back to a delete-on-reboot entry instead of leaving the
  * .sys in ProgramData forever. */
@@ -1123,11 +1366,14 @@ static void ci_swap_end(CI_SWAP* s, int verbose) {
 }
 
 /* Stage, register and start our image.  Leaves the service registered on
- * success (the caller deletes the key once the channel answers). */
+ * success (the caller deletes the key once the channel answers, unless park
+ * mode keeps it so the image stays unloadable by name). */
 static int start_our_driver(const char* drv, char* staged, DWORD staged_cap,
-                            int verbose) {
+                            int verbose, int park, const char* chan) {
     char tmp[MAX_PATH];
+    char key[512];
     DWORD n;
+    DWORD parkv = park ? 1u : 0u;
     (void)verbose;
     n = GetTempPathA(MAX_PATH, tmp);
     if (!n || n >= MAX_PATH) {
@@ -1148,6 +1394,19 @@ static int start_our_driver(const char* drv, char* staged, DWORD staged_cap,
     if (!svc_install(g_drv_service, staged)) {
         sp_log(SP_LOG_ERR, "driver: cannot register %s (%lu)", g_drv_service,
                GetLastError());
+        return 0;
+    }
+    /* DriverEntry gets this key's path from NtLoadDriver.  Park keeps the
+     * \Driver name and skips hide_self; Chan replaces the build-time section
+     * suffix, so the channel name is not a static signature. */
+    _snprintf_s(key, sizeof key, _TRUNCATE,
+                "SYSTEM\\CurrentControlSet\\Services\\%s", g_drv_service);
+    if (!sp_reg_set(key, "Park", REG_DWORD, &parkv, sizeof parkv) ||
+        !sp_reg_set(key, "Chan", REG_SZ, chan, (DWORD)strlen(chan) + 1)) {
+        sp_log(SP_LOG_ERR,
+               "driver: cannot write the Park/Chan parameters to %s", key);
+        svc_stop_delete(g_drv_service);
+        remove_staged(staged);
         return 0;
     }
     if (!svc_start(g_drv_service)) {
@@ -1251,14 +1510,15 @@ static int resolve_gci(unsigned long long ci, DWORD rva, DWORD vsz,
  * including when our image fails to start.  Returns 1 iff our image started. */
 static int ci_load_attempt(unsigned long long nt, unsigned long long ci,
                            unsigned long long gci, const char* drv,
-                           char* staged, DWORD cap, int verbose) {
+                           char* staged, DWORD cap, int verbose, int park,
+                           const char* chan) {
     CI_SWAP swap;
     unsigned int stock = 0, verify = 0;
     int started;
 
     memset(&swap, 0, sizeof swap);
     if (ci_swap_begin(nt, ci, &swap, verbose)) {
-        started = start_our_driver(drv, staged, cap, verbose);
+        started = start_our_driver(drv, staged, cap, verbose, park, chan);
         ci_swap_end(&swap, verbose);
         return started;
     }
@@ -1279,7 +1539,7 @@ static int ci_load_attempt(unsigned long long nt, unsigned long long ci,
                "this vehicle is read-only or KDP-protected", verify);
         return 0;
     }
-    started = start_our_driver(drv, staged, cap, verbose);
+    started = start_our_driver(drv, staged, cap, verbose, park, chan);
     if (!rtc_write(gci, stock)) {
         sp_log(SP_LOG_ERR, "driver: CANNOT RESTORE g_CiOptions - REBOOT NOW");
         return 0;
@@ -1316,13 +1576,14 @@ void sp_driver_unload_hint(void) {
            "stays resident until reboot");
 }
 
-int sp_driver_load(const char* exe_dir, int verbose) {
+int sp_driver_load(const char* exe_dir, int verbose, int park) {
     char drv[MAX_PATH] = "";
     char vehicle[MAX_PATH] = "";
     char staged_pskd[MAX_PATH] = "";
     char staged_swn[MAX_PATH] = "";
     char staged_rtc[MAX_PATH] = "";
     char staged_ours[MAX_PATH] = "";
+    char chan[64] = "";
     char ci_dll[MAX_PATH];
     unsigned long long ci = 0, nt = 0, gci = 0;
     DWORD rva = 0, vsz = 0;
@@ -1349,8 +1610,27 @@ int sp_driver_load(const char* exe_dir, int verbose) {
     }
 
     if (sp_driver_ready()) {
-        if (verbose) sp_log(SP_LOG_INFO, "driver: channel already answers");
+        if (verbose)
+            sp_log(SP_LOG_INFO, "driver: channel already answers");
+        if (park)
+            sp_log(SP_LOG_WARN,
+                   "driver: the resident image was loaded by an earlier "
+                   "process; only that process's --park choice applies.  If it "
+                   "was not parked, run `park` and reboot on failure");
         return 1;
+    }
+    /* A module staged from %TEMP% that is still mapped but no longer answers
+     * is our own image from a crashed run (or a vehicle that failed to
+     * unload).  It cannot be retired without its service key, so refuse before
+     * staging a second image on top. */
+    {
+        char self[64];
+        if (sp_resident_self(self, sizeof self)) {
+            sp_log(SP_LOG_ERR,
+                   "driver: staged module %s is still mapped and the channel "
+                   "does not answer; reboot before loading again", self);
+            return 0;
+        }
     }
     if (!sp_is_admin()) {
         sp_log(SP_LOG_ERR,
@@ -1375,6 +1655,9 @@ int sp_driver_load(const char* exe_dir, int verbose) {
      * gone) and refuse to stack a second vehicle on a resident one: the device
      * name would collide and the new stage would not start. */
     cleanup_stale_stages(exe_dir, verbose);
+    /* Nothing staged is mapped at this point, so every `kbd*` parking key still
+     * in the registry belongs to an image from an earlier boot. */
+    svc_sweep_stale_parked(verbose);
     {
         char rv[64];
         if (sp_resident_vehicle(rv, sizeof rv)) {
@@ -1388,6 +1671,13 @@ int sp_driver_load(const char* exe_dir, int verbose) {
     make_rtc_service();
     make_pskd_service();
     make_service(g_wn_service, sizeof g_wn_service, "wnf");
+    /* Fresh section suffix per load.  Persisted so every later process (apply,
+     * stat, park) opens the same name; the service key carries it into the
+     * image before DriverEntry runs. */
+    sp_chan_rotate(chan, sizeof chan);
+    if (verbose)
+        sp_log(SP_LOG_INFO, "driver: channel suffix negotiated (%u chars)",
+               (unsigned)strlen(chan));
     if (!find_driver(exe_dir, drv, sizeof drv)) {
         sp_log(SP_LOG_ERR,
                "driver: spoof_drv.sys not found (build driver\\build_spoof.bat)");
@@ -1491,7 +1781,8 @@ int sp_driver_load(const char* exe_dir, int verbose) {
                            "driver: CiPolicy dword not readable; callback "
                            "swap only");
                 started = ci_load_attempt(nt, ci, gci, drv, staged_ours,
-                                          sizeof staged_ours, verbose);
+                                          sizeof staged_ours, verbose, park,
+                                          chan);
                 if (!started) {
                     sp_log(SP_LOG_WARN,
                            "driver: PSKD64 could not complete the load; "
@@ -1544,7 +1835,8 @@ int sp_driver_load(const char* exe_dir, int verbose) {
                            "driver: CiPolicy dword not readable; callback "
                            "swap only");
                 started = ci_load_attempt(nt, ci, gci, drv, staged_ours,
-                                          sizeof staged_ours, verbose);
+                                          sizeof staged_ours, verbose, park,
+                                          chan);
                 if (!started) {
                     sp_log(SP_LOG_WARN,
                            "driver: signeddrv could not complete the load; "
@@ -1584,7 +1876,7 @@ int sp_driver_load(const char* exe_dir, int verbose) {
             goto fail;
         }
         started = ci_load_attempt(nt, ci, gci, drv, staged_ours,
-                                  sizeof staged_ours, verbose);
+                                  sizeof staged_ours, verbose, park, chan);
         if (!started) goto fail;
     }
 
@@ -1607,6 +1899,9 @@ int sp_driver_load(const char* exe_dir, int verbose) {
         sp_log(SP_LOG_ERR,
                "driver: image started but the channel does not answer "
                "(service state %s)", svc_running(g_drv_service) ? "running" : "not running");
+        sp_log(SP_LOG_INFO,
+               "driver: negotiated channel %s%s%s; the image stayed mapped",
+               chan[0] ? "\"" : "", chan, chan[0] ? "\"" : "");
         goto fail;
     }
     if (rep.reserved != SP_PROTO) {
@@ -1617,8 +1912,8 @@ int sp_driver_load(const char* exe_dir, int verbose) {
         goto fail;
     }
     g_ready_cached = 1;
-    sp_log(SP_LOG_OK, "driver: kernel image loaded and hidden (protocol 0x%08x)",
-           rep.reserved);
+    sp_log(SP_LOG_OK, "driver: kernel image loaded%s (protocol 0x%08x)",
+           park ? " in park mode" : " and hidden", rep.reserved);
 
     /* --- retire the borrowed vehicle through the resident image -------- */
     /* signeddrv's DriverEntry is IoCreateDriver(NULL, ...), so the service's
@@ -1671,10 +1966,20 @@ int sp_driver_load(const char* exe_dir, int verbose) {
     }
 
     /* --- leave no service or file behind ------------------------------ */
-    svc_repoint(g_drv_service);
-    svc_delete_only(g_drv_service);
-    delete_or_schedule(staged_ours);
+    if (park) {
+        /* The image is intentionally left unloadable by name.  Keep the
+         * service key (it carries Park/Chan) and the staged file; `park`
+         * resolves both through the key and calls NtUnloadDriver. */
+        sp_log(SP_LOG_INFO,
+               "driver: park mode - service key %s kept until `park` unloads "
+               "the image", g_drv_service);
+    } else {
+        svc_repoint(g_drv_service);
+        svc_delete_only(g_drv_service);
+        delete_or_schedule(staged_ours);
+    }
     ok = 1;
+    g_loaded_here = 1;
 
 fail:
     pskd_close();
@@ -1694,12 +1999,20 @@ fail:
     }
     if (!ok) {
         /* If the image did start but the channel is stale, the service key is
-         * still registered.  Repoint it at a signed system driver before
-         * deleting it so the registry never names the unsigned staging file,
-         * then remove the file. */
-        svc_repoint(g_drv_service);
-        svc_delete_only(g_drv_service);
-        delete_or_schedule(staged_ours);
+         * still registered.  A normal load repoints it at a signed system
+         * driver before deleting it so the registry never names the unsigned
+         * staging file.  Park mode keeps the key (and the file it names): the
+         * image is still addressable through it, so the next `park` can call
+         * NtUnloadDriver and retire it without a reboot. */
+        if (park) {
+            sp_log(SP_LOG_INFO,
+                   "driver: park mode - service key %s kept; run an elevated "
+                   "`park` to unload the image without a reboot", g_drv_service);
+        } else {
+            svc_repoint(g_drv_service);
+            svc_delete_only(g_drv_service);
+            delete_or_schedule(staged_ours);
+        }
         remove_staged(staged_pskd);
         remove_staged(staged_swn);
         remove_staged(staged_rtc);
@@ -1716,4 +2029,307 @@ fail:
                    "launching the game", rv);
     }
     return ok;
+}
+
+/* Find the service key a park-mode load left behind.  The key is the only
+ * handle NtUnloadDriver has on the image, so `park` must locate it without a
+ * side file.  A stale key from an earlier boot is matched by the Park value
+ * and, when possible, by the negotiated channel. */
+static int svc_find_parked(const char* chan, char* out, size_t cap) {
+    char** names = NULL;
+    unsigned count = 0, i;
+    char fallback[64] = "";
+    if (out && cap) out[0] = 0;
+    if (!sp_reg_enum_subkeys("SYSTEM\\CurrentControlSet\\Services", &names,
+                             &count))
+        return 0;
+    for (i = 0; i < count; ++i) {
+        char key[512], c[64];
+        DWORD park = 0;
+        if (strncmp(names[i], "kbd", 3) != 0) continue;
+        _snprintf_s(key, sizeof key, _TRUNCATE,
+                    "SYSTEM\\CurrentControlSet\\Services\\%s", names[i]);
+        if (!sp_reg_get_dword(key, "Park", &park) || park != 1) continue;
+        if (chan && chan[0]) {
+            if (!sp_reg_get_str(key, "Chan", c, sizeof c) ||
+                strcmp(c, chan) != 0) {
+                /* The channel file can be lost while the key survives (a failed
+                 * park, a manual cleanup).  A `kbd*` key with Park=1 is still
+                 * ours, and there can only be one resident image, so unload it
+                 * rather than reporting it as unretirable. */
+                if (!fallback[0])
+                    _snprintf_s(fallback, sizeof fallback, _TRUNCATE, "%s",
+                                names[i]);
+                continue;
+            }
+        }
+        if (out && cap) _snprintf_s(out, cap, _TRUNCATE, "%s", names[i]);
+        sp_reg_free_list(names, count);
+        return 1;
+    }
+    if (fallback[0]) {
+        if (out && cap) _snprintf_s(out, cap, _TRUNCATE, "%s", fallback);
+        sp_reg_free_list(names, count);
+        return 1;
+    }
+    sp_reg_free_list(names, count);
+    return 0;
+}
+
+/* Run the unload in a fresh process.  See g_loaded_here: NtUnloadDriver issued
+ * by the process that loaded the image has been seen to return STATUS_SUCCESS
+ * and leave the image in PsLoadedModuleList, while the same request from a
+ * process that only opens the channel completes.  The child runs the normal
+ * `park` action, so its key cleanup, file removal and diagnostics are the same
+ * as a manual park.  Returns -1 when the child cannot be started. */
+static int park_in_child(void) {
+    char exe[MAX_PATH], cmd[MAX_PATH + 16];
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    DWORD code = 1, flags = 0;
+    if (!GetModuleFileNameA(NULL, exe, sizeof exe)) return -1;
+    if (_snprintf_s(cmd, sizeof cmd, _TRUNCATE, "\"%s\" park", exe) < 0)
+        return -1;
+    /* A console parent shares its console, so the child's log lands where the
+     * user already looks.  The GUI has no console, and a visible window for a
+     * few hundred milliseconds would be noise; it still gets the parent's
+     * summary line. */
+    if (!GetConsoleWindow()) flags |= CREATE_NO_WINDOW;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    memset(&pi, 0, sizeof pi);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, flags, NULL, NULL, &si,
+                        &pi)) {
+        sp_log(SP_LOG_WARN,
+               "park: cannot start a fresh park process (error %lu)",
+               GetLastError());
+        return -1;
+    }
+    if (WaitForSingleObject(pi.hProcess, 120000) != WAIT_OBJECT_0) {
+        sp_log(SP_LOG_WARN, "park: the park process did not finish in time");
+        code = 1;
+    } else if (!GetExitCodeProcess(pi.hProcess, &code)) {
+        code = 1;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0;
+}
+
+static const char* mark_yes(int present) { return present ? "yes" : "no"; }
+
+/* What the image wrote at load time.  Read before the unload call and never
+ * deleted: these values are the only proof that this build ran with this key
+ * and that the worker tick restored DRVO_LEGACY_DRIVER (the flag the loader
+ * clears once DriverEntry returns without a device object). */
+typedef struct {
+    int has_entry, has_tick, has_dev, has_sect, has_unload, has_refs;
+    DWORD entry, tick, refs;
+    uint64_t dev, sect, unload;
+} PARK_LOAD_MARKS;
+
+static void park_read_load_marks(const char* key, PARK_LOAD_MARKS* m) {
+    memset(m, 0, sizeof *m);
+    m->has_entry  = sp_reg_get_dword(key, "MarkEntry", &m->entry);
+    m->has_tick   = sp_reg_get_dword(key, "MarkTick", &m->tick);
+    m->has_dev    = sp_reg_get_qword(key, "MarkDev", &m->dev);
+    m->has_sect   = sp_reg_get_qword(key, "MarkSection", &m->sect);
+    m->has_unload = sp_reg_get_qword(key, "MarkUnload", &m->unload);
+    m->has_refs   = sp_reg_get_dword(key, "MarkRefs", &m->refs);
+    if (!m->has_entry) {
+        sp_log(SP_LOG_INFO,
+               "park: the key has no load marks - the image predates this build "
+               "or cannot write its own key");
+        return;
+    }
+    sp_log(SP_LOG_INFO,
+           "park: load marks entry=0x%lx tick=0x%lx legacy@tick=%s dev=0x%llx "
+           "section=0x%llx unload=0x%llx refs=%s",
+           (unsigned long)m->entry,
+           (unsigned long)(m->has_tick ? m->tick : 0),
+           !m->has_tick ? "none"
+                        : ((m->tick & 2u) ? "set" : "cleared"),
+           (unsigned long long)(m->has_dev ? m->dev : 0),
+           (unsigned long long)(m->has_sect ? m->sect : 0),
+           (unsigned long long)(m->has_unload ? m->unload : 0),
+           m->has_refs ? "present" : "none");
+    if (m->has_refs)
+        sp_log(SP_LOG_INFO, "park: load refs=%lu", (unsigned long)m->refs);
+}
+
+/* Explain a park that failed with the trail the image leaves in its own service
+ * key.  Presence is the event: MarkEntry proves DriverEntry ran with this key,
+ * MarkTick the first worker tick (where the legacy flag is restored), MarkRan
+ * the unload routine and MarkDone its completion.  Together they separate "the
+ * I/O manager accepted the call but never entered the routine" from "the
+ * routine ran and the driver object outlived it".  The status of a repeated
+ * NtUnloadDriver tells the same thing from the I/O manager's side: a driver
+ * whose object is already being deleted refuses the repeat, while a call that
+ * never acted is accepted again. */
+static void park_marker_report(const char* key, const PARK_LOAD_MARKS* m,
+                               unsigned long st1, unsigned long st2) {
+    DWORD ran = 0, done = 0, rrefs = 0;
+    uint64_t rdev = 0, rsect = 0;
+    int h_ran   = sp_reg_get_dword(key, "MarkRan", &ran);
+    int h_done  = sp_reg_get_dword(key, "MarkDone", &done);
+    int h_rdev  = sp_reg_get_qword(key, "MarkRanDev", &rdev);
+    int h_rsect = sp_reg_get_qword(key, "MarkRanSection", &rsect);
+    int h_rrefs = sp_reg_get_dword(key, "MarkRanRefs", &rrefs);
+
+    sp_log(SP_LOG_WARN,
+           "park: unload marks ran=%s done=%s dev=0x%llx section=0x%llx "
+           "refs=%s",
+           mark_yes(h_ran), mark_yes(h_done),
+           (unsigned long long)(h_rdev ? rdev : 0),
+           (unsigned long long)(h_rsect ? rsect : 0),
+           h_rrefs ? "present" : "none");
+    if (h_rrefs)
+        sp_log(SP_LOG_WARN, "park: refs at unload entry=%lu",
+               (unsigned long)rrefs);
+    sp_log(SP_LOG_WARN,
+           "park: NtUnloadDriver statuses 0x%08lx then 0x%08lx", st1, st2);
+    if (!m->has_entry)
+        sp_log(SP_LOG_WARN,
+               "park: no load marks in the key - the image predates this build "
+               "or the key is not writable; reboot to replace it");
+    else if (!h_ran)
+        sp_log(SP_LOG_WARN,
+               "park: the I/O manager returned success without entering the "
+               "unload routine%s%s",
+               (m->has_dev && m->dev)
+                   ? " (a device object is on the driver object)"
+                   : "",
+               (st2 == 0xC0000056ul || st2 == 0xC0000034ul)
+                   ? " - but the repeat is refused, so it did start the "
+                     "unload"
+                   : (st2 == 0x00000000ul)
+                         ? "; the repeat is accepted again, so nothing was "
+                           "started"
+                         : "");
+    else if (!h_done)
+        sp_log(SP_LOG_WARN,
+               "park: the unload routine was entered (flags 0x%lx) and never "
+               "returned", (unsigned long)ran);
+    else if (m->has_sect && !m->sect)
+        sp_log(SP_LOG_WARN,
+               "park: the unload routine returned (flags 0x%lx) but DriverSection "
+               "was never set - the object cannot unmap the image",
+               (unsigned long)ran);
+    else
+        sp_log(SP_LOG_WARN,
+               "park: the unload routine returned (flags 0x%lx) but the image "
+               "survived%s", (unsigned long)ran);
+}
+
+int sp_driver_park(void) {
+    char chan[64] = "";
+    char svc[64] = "";
+    char key[512];
+    char img[1024] = "";
+    char self[64] = "";
+    PARK_LOAD_MARKS marks;
+    int ready, resident;
+    unsigned i;
+    unsigned long st1 = 0, st2 = 0;
+
+    if (!sp_is_admin()) {
+        sp_log(SP_LOG_ERR, "park: run this from an elevated prompt");
+        return 0;
+    }
+    if (g_loaded_here) {
+        int r = park_in_child();
+        if (r > 0) {
+            /* The child unloaded the image, but this process is the one that
+             * loaded it: it still caches the pre-park "ready" answer and holds
+             * the channel view.  Drop both, otherwise an in-process preflight
+             * (`cycle`) reports the image it just parked as still answering.
+             * On failure keep the negotiated channel name: the child kept the
+             * service key, so a later `park` must be able to reach the image. */
+            g_ready_cached = 0;
+            sp_chan_clear();
+            return 1;
+        }
+        if (r == 0) return 0;
+        sp_log(SP_LOG_WARN, "park: unloading from this process instead");
+    }
+    enable_privilege("SeLoadDriverPrivilege");
+    sp_chan_name(chan, sizeof chan);
+    ready = sp_driver_ready();
+    resident = sp_resident_self(self, sizeof self);
+
+    if (!svc_find_parked(chan, svc, sizeof svc)) {
+        if (!resident) {
+            sp_chan_clear();
+            sp_log(SP_LOG_OK, "park: no kernel image is resident");
+            return 1;
+        }
+        sp_log(SP_LOG_ERR,
+               "park: %s is resident but no parked service key matches - it "
+               "was loaded without --park and cannot be unloaded; use %s",
+               self,
+               sp_fast_startup()
+                   ? "Restart (Fast Startup preserves the kernel across "
+                     "Shutdown)"
+                   : "a reboot");
+        return 0;
+    }
+
+    _snprintf_s(key, sizeof key, _TRUNCATE,
+                "SYSTEM\\CurrentControlSet\\Services\\%s", svc);
+    if (!sp_reg_get_str(key, "ImagePath", img, sizeof img)) img[0] = 0;
+
+    /* Keep the load-time marks (they are the only record of what the image saw
+     * at load); clear only the ones the unload routine writes, so their
+     * presence after the call is this attempt's. */
+    park_read_load_marks(key, &marks);
+    sp_reg_del(key, "MarkRan");
+    sp_reg_del(key, "MarkRanDev");
+    sp_reg_del(key, "MarkRanSection");
+    sp_reg_del(key, "MarkDone");
+
+    if (ready) {
+        sp_chan_stop();
+        g_ready_cached = 0;
+    }
+    (void)nt_driver_call(svc, 1);
+    st1 = g_nt_last;
+    /* A completed unload only disappears from PsLoadedModuleList after the I/O
+     * manager has dropped the driver object, so give the teardown a moment
+     * before calling the image stuck. */
+    for (i = 0; i < 40 && sp_resident_self(self, sizeof self); ++i) Sleep(50);
+    if (sp_resident_self(self, sizeof self)) {
+        /* Repeat the call once.  A driver whose object is already being deleted
+         * refuses it (STATUS_DELETE_PENDING), while one the I/O manager never
+         * acted on accepts it again (STATUS_SUCCESS): the pair separates "the
+         * routine ran and the image outlived the object" from "the call was a
+         * no-op", which the marks alone cannot when the image is an old build. */
+        (void)nt_driver_call(svc, 1);
+        st2 = g_nt_last;
+        for (i = 0; i < 10 && sp_resident_self(self, sizeof self); ++i) Sleep(50);
+    }
+    if (sp_resident_self(self, sizeof self)) {
+        park_marker_report(key, &marks, st1, st2);
+        sp_log(SP_LOG_ERR,
+               "park: %s is still mapped (NtUnloadDriver 0x%08lx then 0x%08lx); "
+               "the service key is kept - use %s before launching the game",
+               self, st1, st2,
+               sp_fast_startup()
+                   ? "Restart (Fast Startup preserves the kernel across "
+                     "Shutdown)"
+                   : "a reboot");
+        return 0;
+    }
+
+    svc_stop_delete(svc);
+    if (img[0]) {
+        char* p = img;
+        if (strncmp(p, "\\??\\", 4) == 0) p += 4;
+        if (p[0] && _strnicmp(p, "\\SystemRoot", 11) != 0)
+            delete_or_schedule(p);
+    }
+    sp_chan_clear();
+    sp_log(SP_LOG_OK,
+           "park: kernel image unloaded, service key and staging file removed; "
+           "PsLoadedModuleList is clean");
+    return 1;
 }

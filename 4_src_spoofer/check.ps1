@@ -35,7 +35,13 @@ Write-Host ("binary: {0}" -f $exe)
 Write-Host ""
 
 Check 'selftest' 'selftest: PASS' $null { & $exe selftest } 0
+Check 'selftest covers gpt layout' 'gpt selftest: crc and GUID derivation ok' $null { & $exe selftest } 0
+Check 'selftest covers pnp layout' 'pnp selftest: property blob layout ok' $null { & $exe selftest } 0
+Check 'selftest covers registry string encoding' 'reg selftest: REG_SZ is UTF-16LE' $null { & $exe selftest } 0
 Check 'help lists new vector flags' '--no-extra' $null { & $exe --help } 0
+Check 'help lists gpt and pnp vectors' '--pnp[\s\S]*--gpt' $null { & $exe --help } 0
+Check 'help lists park mode' '--park[\s\S]*--no-park' $null { & $exe --help } 0
+Check 'help lists the driver scan' 'drivers     read-only' $null { & $exe --help } 0
 Check 'help lists trace/hostname flags' '--no-traces[\s\S]*--no-hostname' $null { & $exe --help } 0
 Check 'help lists gameids flag' '--no-gameids' $null { & $exe --help } 0
 Check 'help lists the audit action' 'audit       read-only' $null { & $exe --help } 0
@@ -55,6 +61,9 @@ Check 'residual report is read-only' 'residual: report complete' $null {
 } 0
 Check 'residual reports firmware identifiers' 'residual: firmware BIOS' $null {
     & $exe residual --no-disk --no-gpu
+} 0
+Check 'driver scan is read-only' 'drivers: (RUNNING|scan complete)' $null {
+    & $exe drivers
 } 0
 Check 'help lists heal and consistency' 'consistency[\s\S]*heal' $null { & $exe --help } 0
 Check 'consistency reports registry vs hardware' 'consistency: registry view vs raw hardware' $null {
@@ -118,6 +127,13 @@ Check 'binary carries the kernel loader' 'kernel loader present' $null {
 Check 'driver image is staged for the loader' 'staged' $null {
     $sys = Join-Path $PSScriptRoot 'res\spoof_drv.sys'
     if (Test-Path $sys) { 'staged' } else { 'missing res\spoof_drv.sys' }
+} 0
+Check 'driver records the park trail' 'park trail present' $null {
+    $src = Join-Path $PSScriptRoot 'driver\spoof_drv.c'
+    $s = Get-Content $src -Raw
+    if ($s -match 'note_driver_state' -and $s -match 'MarkEntry' -and
+        $s -match 'MarkRan' -and $s -match 'MarkDone') { 'park trail present' }
+    else { 'park trail missing' }
 } 0
 Check 'cycle --dry-run writes nothing' 'cycle: dry run - nothing is written' $null {
     & $exe cycle --dry-run

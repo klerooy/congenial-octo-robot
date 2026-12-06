@@ -113,6 +113,10 @@ typedef struct {
     u32 Length, Pad0; void* RootDirectory; USTR* ObjectName;
     u32 Attributes, Pad1; void *SecurityDescriptor, *SecurityQualityOfService;
 } OBJ;
+typedef struct {
+    u32 TitleIndex, Type, DataLength;
+    u8  Data[1];
+} KVP;
 typedef struct { u32 LowPart; long HighPart; } PA;
 typedef struct { PA BaseAddress; long long NumberOfBytes; } PM_RANGE;
 
@@ -142,13 +146,19 @@ typedef struct { LIST_LINKS List; WORKER_ROUTINE WorkerRoutine; void* Parameter;
 #define DEV_DRVOBJ   0x08
 #define DEV_REFCNT   0x04
 #define DEV_ATTACHED 0x18
+#define DRV_DEVLIST  0x08
 #define DRV_FLAGS    0x10
 #define DRV_START    0x18
 #define DRV_SIZE     0x20
+#define DRV_SECTION  0x28
 #define DRV_MAJOR    0x70
 #define DRV_UNLOAD   0x68
-#define DRV_LEGACY   0x00000001u  /* DRVO_LEGACY_DRIVER  */
-#define DRV_UNLOADING 0x00000002u /* DRVO_UNLOAD_INVOKED */
+/* DRIVER_OBJECT.Flags bits, from the public wdm.h.  The previous values had
+ * these two swapped: 0x1 is DRVO_UNLOAD_INVOKED, not the legacy flag, so the
+ * driver told the I/O manager on every tick that an unload was already in
+ * progress and NtUnloadDriver returned success without calling the routine. */
+#define DRV_LEGACY    0x00000002u /* DRVO_LEGACY_DRIVER */
+#define DRV_UNLOADING 0x00000001u /* DRVO_UNLOAD_INVOKED */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -248,6 +258,12 @@ __declspec(dllimport) ntstatus ZwMapViewOfSection(void* section, void* process,
                                                   u32 allocType, u32 protect);
 __declspec(dllimport) ntstatus ZwUnmapViewOfSection(void* process, void* base);
 __declspec(dllimport) ntstatus ZwClose(void* handle);
+__declspec(dllimport) ntstatus ZwOpenKey(void** handle, u32 access, OBJ* oa);
+__declspec(dllimport) ntstatus ZwQueryValueKey(void* handle, USTR* name,
+                                               u32 class, void* info, u32 len,
+                                               u32* result);
+__declspec(dllimport) ntstatus ZwSetValueKey(void* handle, USTR* name, u32 title,
+                                             u32 type, void* data, u32 len);
 
 __declspec(dllimport) void ExQueueWorkItem(void* item, u32 queueType);
 __declspec(dllimport) void KeInitializeTimer(void* timer);
@@ -274,6 +290,16 @@ static volatile long g_queued;
  * loader has finished the post-DriverEntry bookkeeping. */
 static void*    g_driver_obj;
 static volatile long g_hidden;
+/* Negotiated by the loader through the service key.  Park mode keeps the
+ * \Driver name and the service key so user mode can call NtUnloadDriver after
+ * the persistent vectors are applied. */
+static int      g_park;
+static char     g_chan[34];
+/* The service key path as DriverEntry received it.  Kept so the unload path can
+ * leave its markers in the same key the loader will read them from. */
+static wchar    g_svc_path[512];
+static USTR     g_svc;
+static int      g_mark_tick;
 
 static void zero(void* p, u32 n) { u8* b = (u8*)p; while (n--) *b++ = 0; }
 static void copy(void* d, const void* s, u32 n) {
@@ -292,6 +318,123 @@ static void sleep_ms(long ms) {
 static u32 wlen(const wchar* s) { u32 n = 0; while (s[n]) ++n; return n; }
 static void put_ascii(wchar* d, u32* p, const char* s) {
     while (*s) d[(*p)++] = (wchar)(u8)*s++;
+}
+
+/* ---- service-key parameters ------------------------------------------- */
+/* DriverEntry receives the registry path of the service that NtLoadDriver just
+ * created.  The loader puts Park/Chan there before the image starts, so no
+ * global registry key or fixed section name is needed. */
+/* Returns the number of bytes copied into out, 0 on failure.  REG_SZ and
+ * REG_EXPAND_SZ data are UTF-16LE in the registry even though the loader writes
+ * them with RegSetValueExA, so the caller that wants text has to decode it;
+ * a raw byte copy would stop at the first zero byte and yield one character. */
+static u32 read_service_value(USTR* path, const wchar* name, void* out,
+                              u32 cap, u32* type) {
+    OBJ oa;
+    void* h = 0;
+    USTR vn;
+    u8 buf[512];
+    u32 got = 0, n = 0;
+    KVP* kv = (KVP*)buf;
+    ntstatus st;
+    if (!path || !path->Buffer || !name || !out || !cap) return 0;
+    zero(&oa, sizeof oa);
+    oa.Length = sizeof oa;
+    oa.ObjectName = path;
+    oa.Attributes = 0x40;               /* OBJ_CASE_INSENSITIVE */
+    st = ZwOpenKey(&h, 0x20019u /* KEY_READ */, &oa);
+    if (!NT_SUCCESS(st)) return 0;
+    vn.Length = (u16)(wlen(name) * 2);
+    vn.MaximumLength = vn.Length;
+    vn.Buffer = (wchar*)name;
+    st = ZwQueryValueKey(h, &vn, 2 /* KeyValuePartialInformation */, buf,
+                         sizeof buf, &got);
+    if (NT_SUCCESS(st) && got >= 8) {
+        n = kv->DataLength;
+        if (n > cap) n = cap;
+        copy(out, kv->Data, n);
+        if (type) *type = kv->Type;
+    }
+    ZwClose(h);
+    return n;
+}
+
+static u32 read_service_dword(USTR* path, const wchar* name, u32 fallback) {
+    u32 v = fallback, type = 0;
+    if (read_service_value(path, name, &v, sizeof v, &type) == sizeof v &&
+        type == 4 /* REG_DWORD */)
+        return v;
+    return fallback;
+}
+
+/* Decode a REG_SZ/REG_BINARY channel suffix into a plain ASCII name.  The
+ * suffix alphabet is [A-Za-z0-9_], so anything else means the value is not
+ * ours and the caller falls back to the build-time name. */
+static int read_service_ascii(USTR* path, const wchar* name, char* out,
+                              u32 cap) {
+    u8 raw[96];
+    u32 type = 0, n, i, o = 0;
+    if (!out || cap < 2) return 0;
+    out[0] = 0;
+    n = read_service_value(path, name, raw, sizeof raw, &type);
+    if (!n) return 0;
+    if (type == 1 /* REG_SZ, UTF-16LE */) {
+        for (i = 0; i + 1 < n; i += 2) {
+            u32 wc = (u32)raw[i] | ((u32)raw[i + 1] << 8);
+            if (!wc) break;
+            if (wc > 126 || o + 1 >= cap) return 0;
+            out[o++] = (char)wc;
+        }
+    } else if (type == 3 /* REG_BINARY, raw ANSI */) {
+        for (i = 0; i < n && raw[i]; ++i) {
+            if (raw[i] > 126 || o + 1 >= cap) return 0;
+            out[o++] = (char)raw[i];
+        }
+    } else {
+        return 0;
+    }
+    out[o] = 0;
+    for (i = 0; i < o; ++i) {
+        char ch = out[i];
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+              (ch >= '0' && ch <= '9') || ch == '_')) {
+            out[i] = 0;
+            break;
+        }
+    }
+    return out[0] != 0;
+}
+
+/* Write one marker back into the service key.  `park` deletes the markers
+ * before it calls NtUnloadDriver and reads them afterwards, so the presence of
+ * a value is the event it reports on: DriverEntry ran with this key, the first
+ * worker tick ran, the unload routine was entered and whether it returned.
+ * Without the trail a park that returns STATUS_SUCCESS and leaves the image
+ * mapped cannot be told apart from one the I/O manager never acted on. */
+static void write_service_value(const wchar* name, u32 type, const void* data,
+                                u32 len) {
+    OBJ oa;
+    void* h = 0;
+    USTR vn;
+    ntstatus st;
+    if (!g_svc.Buffer || !name || !data || !len) return;
+    zero(&oa, sizeof oa);
+    oa.Length = sizeof oa;
+    oa.ObjectName = &g_svc;
+    oa.Attributes = 0x40;               /* OBJ_CASE_INSENSITIVE */
+    st = ZwOpenKey(&h, 0x20006u /* KEY_WRITE */, &oa);
+    if (!NT_SUCCESS(st)) return;
+    vn.Length = (u16)(wlen(name) * 2);
+    vn.MaximumLength = vn.Length;
+    vn.Buffer = (wchar*)name;
+    (void)ZwSetValueKey(h, &vn, 0, type, (void*)data, len);
+    ZwClose(h);
+}
+static void mark_dword(const wchar* name, u32 v) {
+    write_service_value(name, 4 /* REG_DWORD */, &v, sizeof v);
+}
+static void mark_qword(const wchar* name, u64 v) {
+    write_service_value(name, 11 /* REG_QWORD */, &v, sizeof v);
 }
 
 /* ---- channel ----------------------------------------------------------- */
@@ -342,8 +485,14 @@ static int open_section(const wchar* name) {
     return 1;
 }
 static int channel_open(void) {
-    wchar name[96]; char suffix[17]; u32 s;
-    decode_suffix(suffix);
+    wchar name[96]; char suffix[34]; u32 s;
+    if (g_chan[0]) {
+        u32 i;
+        for (i = 0; i < sizeof g_chan && g_chan[i]; ++i) suffix[i] = g_chan[i];
+        suffix[i] = 0;
+    } else {
+        decode_suffix(suffix);
+    }
     for (s = 0; s < 16; ++s) {
         build_name(name, s, suffix);
         if (open_section(name)) return 1;
@@ -1921,9 +2070,44 @@ static void timer_dpc(void* dpc, void* ctx, void* a1, void* a2) {
  * intended: it serves until the next boot and then disappears. */
 static void hide_self(void) {
     void* drv = g_driver_obj;
+    if (g_park) return;                 /* park: stay unloadable by name */
     if (g_hidden || !drv) return;
     g_hidden = 1;
     ObMakeTemporaryObject(drv);
+}
+
+/* OBJECT_HEADER.PointerCount sits in front of every object body.  The header
+ * size has been 0x30 on x64 for years, and even if a build moves it the read
+ * stays inside the allocation, so this is a safe diagnostic: the unload
+ * routine records it to show whether extra references kept the object (and
+ * therefore the image) alive after the I/O manager dropped its two. */
+static u32 obj_refs(void* object) {
+    return *(volatile u32*)((u8*)object - 0x30);
+}
+
+/* The I/O manager clears DRVO_LEGACY_DRIVER right after DriverEntry returns when
+ * the driver created no device object, which is exactly what happens here: the
+ * image only patches other drivers' objects.  NtUnloadDriver then refuses the
+ * parked image, so the flag is put back from the first worker tick - that runs
+ * after the post-DriverEntry bookkeeping.  The values seen before the restore,
+ * together with the device list, the image section pointer, the unload pointer
+ * and the object's reference count, are left in the service key so a failed
+ * `park` can say what the kernel actually looked like. */
+static void note_driver_state(void) {
+    void* drv = g_driver_obj;
+    u32 f;
+    if (!drv) return;
+    f = *(u32*)((u8*)drv + DRV_FLAGS);
+    if (!g_mark_tick) {
+        g_mark_tick = 1;
+        mark_dword(L"MarkTick", f);
+        mark_qword(L"MarkDev", *(u64*)((u8*)drv + DRV_DEVLIST));
+        mark_qword(L"MarkSection", *(u64*)((u8*)drv + DRV_SECTION));
+        mark_qword(L"MarkUnload", *(u64*)((u8*)drv + DRV_UNLOAD));
+        mark_dword(L"MarkRefs", obj_refs(drv));
+    }
+    if (!(f & DRV_LEGACY))
+        *(u32*)((u8*)drv + DRV_FLAGS) = f | DRV_LEGACY;
 }
 
 static void work_routine(void* param) {
@@ -1931,6 +2115,7 @@ static void work_routine(void* param) {
     g_queued = 0;
     if (g_stop) return;
     g_in_work = 1;
+    note_driver_state();
     hide_self();
     if (worker_step()) {
         g_stop = 1;
@@ -1945,7 +2130,13 @@ static void work_routine(void* param) {
 static void driver_unload(void* driverObject) {
     long long pause;
     int i;
-    (void)driverObject;
+    if (driverObject) {
+        mark_dword(L"MarkRan", *(u32*)((u8*)driverObject + DRV_FLAGS));
+        mark_qword(L"MarkRanDev", *(u64*)((u8*)driverObject + DRV_DEVLIST));
+        mark_qword(L"MarkRanSection",
+                   *(u64*)((u8*)driverObject + DRV_SECTION));
+        mark_dword(L"MarkRanRefs", obj_refs(driverObject));
+    }
     g_stop = 1;
     for (i = 0; i < 100 && g_in_work; ++i) {
         pause = -10000LL;
@@ -1964,15 +2155,34 @@ static void driver_unload(void* driverObject) {
         unhook_tpm();
     }
     channel_close();
+    mark_dword(L"MarkDone", 1);
 }
 
 ntstatus DriverEntry(void* driverObject, void* registryPath) {
-    (void)registryPath;
+    wchar park_name[] = { 'P', 'a', 'r', 'k', 0 };
+    wchar chan_name[] = { 'C', 'h', 'a', 'n', 0 };
     if (_sp_reloc_anchor == 0) return STATUS_UNSUCCESSFUL;
     g_stop = 0; g_in_work = 0; g_queued = 0;
     g_view = 0; g_handle = 0; g_gen = 0; g_last_seq = 0; g_idle = 0;
     g_driver_obj = driverObject;
     g_hidden = 0;
+    g_park = 0;
+    g_chan[0] = 0;
+    g_mark_tick = 0;
+    g_svc.Buffer = 0; g_svc.Length = 0; g_svc.MaximumLength = 0;
+    if (registryPath) {
+        USTR* rp = (USTR*)registryPath;
+        u32 i, n = (u32)(rp->Length / sizeof(wchar));
+        if (n > sizeof g_svc_path / sizeof g_svc_path[0] - 1)
+            n = (u32)(sizeof g_svc_path / sizeof g_svc_path[0] - 1);
+        for (i = 0; i < n; ++i) g_svc_path[i] = rp->Buffer[i];
+        g_svc_path[n] = 0;
+        g_svc.Length = (u16)(n * 2);
+        g_svc.MaximumLength = g_svc.Length;
+        g_svc.Buffer = g_svc_path;
+        g_park = (int)read_service_dword(&g_svc, park_name, 0);
+        (void)read_service_ascii(&g_svc, chan_name, g_chan, sizeof g_chan);
+    }
     g_disk_hooked = 0; g_disk_armed = 0; g_rule_count = 0;
     g_dhook_count = 0; zero(g_dhooks, sizeof g_dhooks); g_disk_hits = 0;
     zero(g_rules, sizeof g_rules);
@@ -1983,8 +2193,20 @@ ntstatus DriverEntry(void* driverObject, void* registryPath) {
         u32 i;
         for (i = 0; i < 8; ++i) { g_tctx_busy[i] = 0; g_tctx[i].out = 0; }
     }
-    if (driverObject)
+    if (driverObject) {
         *(void**)((u8*)driverObject + DRV_UNLOAD) = (void*)driver_unload;
+        /* NtUnloadDriver only accepts a legacy driver.  Our image creates no
+         * DEVICE_OBJECT on this object, so make the flag explicit instead of
+         * depending on which build-time branch the I/O manager took.  Park
+         * mode needs NtUnloadDriver to resolve this object through its service
+         * key; without the flag the call is refused and the image stays.  The
+         * loader clears it again once DriverEntry returns, so note_driver_state
+         * restores it from the first worker tick. */
+        *(u32*)((u8*)driverObject + DRV_FLAGS) |= DRV_LEGACY;
+        if (g_svc.Buffer)
+            mark_dword(L"MarkEntry",
+                       *(u32*)((u8*)driverObject + DRV_FLAGS));
+    }
 
     zero(&g_work, sizeof g_work);
     g_work.WorkerRoutine = work_routine;

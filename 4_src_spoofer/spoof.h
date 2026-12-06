@@ -44,7 +44,9 @@
 #define VEC_TRACES      0x0800u
 #define VEC_HOSTNAME    0x1000u
 #define VEC_GAMEIDS     0x2000u
-#define VEC_ALL         0x3FFFu
+#define VEC_GPT         0x4000u
+#define VEC_PNP         0x8000u
+#define VEC_ALL         0xFFFFu
 
 /* Consistency-safe profile: only vectors whose spoofed value is also what the
  * OS/device reports, so no registry-vs-hardware mismatch exists for an
@@ -66,6 +68,8 @@
 #define JV_EXTRA   11u
 #define JV_TRACES  12u
 #define JV_HOSTNAME 13u
+#define JV_GPT     14u
+#define JV_PNP     15u
 
 #define SP_MAX_DISKS       16
 #define SP_MAX_PATCHES     192
@@ -223,6 +227,11 @@ typedef struct {
     int      keep_hostname;   /* cycle: leave an already-applied hostname alone */
     int      stealth;         /* extra: skip SystemInformation and the CPU mirror */
     int      kernel;          /* load driver\spoof_drv.sys through the byovd stage */
+    int      park;            /* unload the kernel image before launch           */
+    int      allow_resident;  /* preflight: tolerate a staged module             */
+    int      keep_progress;   /* traces: keep player_prefs/*.dat and settings    */
+    int      deep_traces;     /* traces: also purge Steam userdata for the app   */
+    int      new_id;          /* apply: rotate id.dat before generating ids      */
 
     SP_DISK_SET disk;
     int      disk_scan_ok;
@@ -256,6 +265,10 @@ uint64_t sp_id_seed(void);
  * memory only. */
 void sp_id_readonly(int on);
 void sp_id_reset(const char* tag);
+/* Delete the persistent identity seed so the next apply derives a new
+ * machine-wide fake identity.  Callers must restore first: the journals hold
+ * the real originals and are independent of the seed. */
+int  sp_id_rotate(void);
 void sp_id_reset_bytes(const void* key, size_t n);
 uint32_t sp_id32(void);
 void sp_id_bytes(void* out, size_t n);
@@ -360,6 +373,23 @@ int sp_disk_heal(SP_CTX* c);
 /* Count of PnP values that disagree with the IOCTL descriptor. */
 int sp_disk_pnp_mismatch_report(void);
 
+/* GPT disk identity (DiskGUID in the GPT header).  Opt-in: the write is
+ * persistent and a failure is reported per disk. */
+int sp_gpt_apply(SP_CTX* c, int restore);
+int sp_gpt_verify(SP_CTX* c);
+int sp_gpt_residual_report(void);
+int sp_gpt_selftest(void);
+
+/* PnP bus-reported descriptions.  Opt-in: the storage instance's
+ * DEVPKEY_Device_BusReportedDeviceDesc is rewritten to the same model the disk
+ * vector hands to WMI/SetupAPI, so the bus string does not survive as the one
+ * real copy.  The key is ACL-protected; the write needs SeRestorePrivilege.
+ * Journaled and reversible. */
+int sp_pnp_apply(SP_CTX* c, int restore);
+int sp_pnp_verify(SP_CTX* c);
+int sp_pnp_residual_report(void);
+int sp_pnp_selftest(void);
+
 int sp_smbios_scan(SP_CTX* c, int verbose);
 int sp_smbios_apply(SP_CTX* c, int restore);
 int sp_smbios_verify(SP_CTX* c);
@@ -452,6 +482,11 @@ int sp_gameids_apply(SP_CTX* c, int restore);
 int sp_gameids_verify(SP_CTX* c);
 void sp_gameids_audit(void);
 int sp_gameids_selftest(void);
+/* Proves RegSetValueExA stores REG_SZ as UTF-16LE, which is what the driver
+ * decodes for the channel name from its service key. */
+int sp_reg_selftest(void);
+/* Delete the reset marker (the old ids it carries) after a seed rotation. */
+int sp_gameids_marker_clear(void);
 
 /* Unity Windows deviceUniqueIdentifier = SHA1(BaseBoard.SerialNumber +
  * BIOS.SerialNumber + OperatingSystem.SerialNumber), all three read through
@@ -462,6 +497,9 @@ int sp_unity_id_compute(char out[41], char* board, size_t board_cap,
 /* Record the id before the first apply; a later preflight compares against it */
 int sp_unity_baseline_save(void);
 int sp_unity_baseline_read(char out[41]);
+/* Delete the recorded pre-apply id.  Only valid when no hardware journals are
+ * active: the next apply records the current (already fake) id again. */
+int sp_unity_baseline_clear(void);
 int sp_unity_selftest(void);
 /* 1 = live id equals the recorded baseline (the banned id is still live). */
 int sp_unity_id_unchanged(void);
@@ -485,12 +523,42 @@ unsigned sp_chan_dump(unsigned char* out, unsigned cap);
 int  sp_chan_stop(void);
 
 /* ---- driver loader ----------------------------------------------------- */
-int  sp_driver_load(const char* exe_dir, int verbose);
+/* park=1 keeps the service key and skips the object-directory hide, so
+ * sp_driver_park() can call NtUnloadDriver and remove the image from
+ * PsLoadedModuleList before the game starts. */
+int  sp_driver_load(const char* exe_dir, int verbose, int park);
 int  sp_driver_ready(void);
 void sp_driver_unload_hint(void);
+/* Unhook, unload the image and delete the service/staged file.  Returns 0 when
+ * the module is still resident; the caller must not launch the game then. */
+int  sp_driver_park(void);
 /* 1 when a module staged from %TEMP% matches a known BYOVD vehicle, i.e. the
  * image a protected game names in "unload ~XXXXXXXX.sys before launching". */
 int  sp_resident_vehicle(char* name, DWORD cap);
+/* 1 when any kernel module is mapped from a %TEMP%\~*.sys staging path (our
+ * image or a leftover vehicle).  Read-only, no handle needed. */
+int  sp_resident_self(char* name, DWORD cap);
+/* Read-only scan of the service keys for a running known-conflict kernel driver
+ * (Sandboxie, Cheat Engine, MSI/RGB ring0 helpers, VM guests, ...) or a kernel
+ * service whose image lives in a user-writable staging path.  Returns the number
+ * of active findings; installed-but-stopped drivers are logged as information. */
+int  sp_driver_conflict_report(void);
+/* Channel section suffix negotiated through the service key.  sp_chan_name
+ * reads %ProgramData%\RRSpoof\chan.dat and falls back to the build-time name;
+ * sp_chan_rotate generates a fresh suffix and persists it; sp_chan_clear
+ * removes the persisted name after the image is gone. */
+int  sp_chan_name(char* out, size_t cap);
+int  sp_chan_rotate(char* out, size_t cap);
+void sp_chan_clear(void);
+/* Park is a mode, not a one-shot flag: `apply --park` unloads the image, and
+ * later processes (the logon `cycle`, preflight, the GUI) must know that the
+ * absence of the kernel hooks is expected.  Persisted in
+ * %ProgramData%\RRSpoof\park.dat and read by sp_engine_defaults. */
+int  sp_park_mode_get(void);
+int  sp_park_mode_set(int on);
+/* 1 when HiberbootEnabled is set: a shutdown preserves the kernel session, so
+ * a staged driver must be cleared with Restart (or by parking it) instead. */
+int  sp_fast_startup(void);
 
 /* ---- engine ------------------------------------------------------------ */
 int  sp_engine_scan(SP_CTX* c);
@@ -499,6 +567,9 @@ int  sp_engine_verify(SP_CTX* c);
 int  sp_engine_restore(SP_CTX* c);
 int  sp_engine_cycle(SP_CTX* c);
 int  sp_engine_preflight(SP_CTX* c);
+/* Drop the persistent id seed and the two files that name the previous fake
+ * identity.  Refuses while any vector journal is active. */
+int  sp_engine_rotate(SP_CTX* c);
 /* Read-only report of the identifiers that still come from the hardware. */
 void sp_engine_residual_report(SP_CTX* c);
 /* Read-only identity inventory for `audit`: registry/OS values plus which

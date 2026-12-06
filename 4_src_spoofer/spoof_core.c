@@ -178,6 +178,20 @@ uint64_t sp_id_seed(void) {
     return g_id_seed;
 }
 
+/* Drop the persistent seed.  Journals store the real originals independently,
+ * so a restore after rotation still works; the next apply builds a completely
+ * new fake identity from the fresh seed. */
+int sp_id_rotate(void) {
+    char* p = sp_progdata_path_ex("id.dat", 0);
+    int ok = 1;
+    if (p && sp_exists(p)) ok = DeleteFileA(p) != 0;
+    free(p);
+    g_id_ready = 0;
+    g_id_seed = 0;
+    g_id_state = 0;
+    return ok;
+}
+
 static uint64_t id_mix(uint64_t x) {
     x += 0x9E3779B97F4A7C15ull;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
@@ -468,6 +482,38 @@ void sp_fit_model(const char* src, int gpu, char* out, size_t cap) {
 /* ----------------------------------------------------------------------- */
 /* registry                                                                */
 /* ----------------------------------------------------------------------- */
+/* Some PnP keys under Enum (the device Properties store) grant SYSTEM full
+ * control and only read access to Administrators.  SeBackupPrivilege lets an
+ * elevated process open them for backup; SeRestorePrivilege does the same for
+ * writes.  Enable both lazily and retry with REG_OPTION_BACKUP_RESTORE; a
+ * normal key that already opened is unaffected. */
+static void reg_priv(const char* name) {
+    HANDLE t;
+    TOKEN_PRIVILEGES tp;
+    LUID luid;
+    if (!OpenProcessToken(GetCurrentProcess(),
+                          TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &t))
+        return;
+    if (LookupPrivilegeValueA(NULL, name, &luid)) {
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        AdjustTokenPrivileges(t, FALSE, &tp, sizeof tp, NULL, NULL);
+    }
+    CloseHandle(t);
+}
+
+static LONG reg_open_bk(const char* path, REGSAM access, HKEY* out) {
+    LONG r;
+    reg_priv("SeBackupPrivilege");
+    reg_priv("SeRestorePrivilege");
+    r = RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, REG_OPTION_BACKUP_RESTORE,
+                      access | KEY_WOW64_64KEY, out);
+    if (r != ERROR_SUCCESS)
+        r = RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0, access, out);
+    return r;
+}
+
 int sp_reg_get(const char* path, const char* name, DWORD* type,
                unsigned char** data, DWORD* len) {
     HKEY k;
@@ -478,6 +524,8 @@ int sp_reg_get(const char* path, const char* name, DWORD* type,
     if (type) *type = 0;
     r = RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0,
                       KEY_QUERY_VALUE | KEY_WOW64_64KEY, &k);
+    if (r == ERROR_ACCESS_DENIED)
+        r = reg_open_bk(path, KEY_QUERY_VALUE, &k);
     if (r != ERROR_SUCCESS) return 0;
     r = RegQueryValueExA(k, name, NULL, &t, NULL, &n);
     if (r != ERROR_SUCCESS) { RegCloseKey(k); return 0; }
@@ -512,6 +560,8 @@ int sp_reg_set(const char* path, const char* name, DWORD type,
     LONG r;
     r = RegCreateKeyExA(HKEY_LOCAL_MACHINE, path, 0, NULL, 0,
                         KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &k, NULL);
+    if (r == ERROR_ACCESS_DENIED)
+        r = reg_open_bk(path, KEY_SET_VALUE, &k);
     if (r != ERROR_SUCCESS) return 0;
     r = RegSetValueExA(k, name, 0, type, (const BYTE*)data, len);
     RegCloseKey(k);
@@ -520,6 +570,40 @@ int sp_reg_set(const char* path, const char* name, DWORD type,
 
 int sp_reg_set_str(const char* path, const char* name, const char* value) {
     return sp_reg_set(path, name, REG_SZ, value, (DWORD)strlen(value) + 1);
+}
+
+/* The kernel driver reads Park (REG_DWORD) and Chan (REG_SZ) from its service
+ * key.  RegSetValueExA stores REG_SZ as UTF-16LE, so the driver decodes pairs of
+ * bytes; a raw byte copy would stop at the first zero and leave a one-character
+ * channel name, which lets the image start and then never reach the section.
+ * This test pins that encoding so a change to sp_reg_set cannot reintroduce the
+ * silent failure. */
+int sp_reg_selftest(void) {
+    static const char want[] = "Ab_9xY2";
+    const char* path = "Software\\RRSpoof\\Selftest";
+    HKEY k;
+    DWORD type = 0, len;
+    wchar_t buf[64];
+    LONG r;
+    size_t i, n = sizeof want - 1;
+    int ok = 0;
+    r = RegCreateKeyExA(HKEY_CURRENT_USER, path, 0, NULL, 0,
+                        KEY_SET_VALUE | KEY_QUERY_VALUE, NULL, &k, NULL);
+    if (r != ERROR_SUCCESS) return 0;
+    r = RegSetValueExA(k, "Chan", 0, REG_SZ, (const BYTE*)want,
+                       (DWORD)sizeof want);
+    if (r == ERROR_SUCCESS) {
+        len = sizeof buf;
+        r = RegQueryValueExW(k, L"Chan", NULL, &type, (LPBYTE)buf, &len);
+        if (r == ERROR_SUCCESS && type == REG_SZ && len == 2 * (n + 1)) {
+            ok = 1;
+            for (i = 0; i < n; ++i)
+                if (buf[i] != (wchar_t)(unsigned char)want[i]) ok = 0;
+        }
+    }
+    RegCloseKey(k);
+    RegDeleteKeyA(HKEY_CURRENT_USER, path);
+    return ok;
 }
 
 int sp_reg_get_dword(const char* path, const char* name, DWORD* out) {
@@ -557,6 +641,8 @@ int sp_reg_del(const char* path, const char* name) {
     LONG r;
     r = RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0,
                       KEY_SET_VALUE | KEY_WOW64_64KEY, &k);
+    if (r == ERROR_ACCESS_DENIED)
+        r = reg_open_bk(path, KEY_SET_VALUE, &k);
     if (r != ERROR_SUCCESS) return 0;
     r = RegDeleteValueA(k, name);
     RegCloseKey(k);
@@ -567,6 +653,7 @@ int sp_reg_key_exists(const char* path) {
     HKEY k;
     LONG r = RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0,
                            KEY_READ | KEY_WOW64_64KEY, &k);
+    if (r == ERROR_ACCESS_DENIED) r = reg_open_bk(path, KEY_READ, &k);
     if (r == ERROR_SUCCESS) { RegCloseKey(k); return 1; }
     return 0;
 }
@@ -578,10 +665,14 @@ int sp_reg_enum_subkeys(const char* path, char*** names, unsigned* count) {
     char** list = NULL;
     unsigned used = 0;
     *names = NULL; *count = 0;
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0,
-                      KEY_READ | KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY,
-                      &k) != ERROR_SUCCESS)
-        return 0;
+    {
+        LONG r = RegOpenKeyExA(HKEY_LOCAL_MACHINE, path, 0,
+                               KEY_READ | KEY_ENUMERATE_SUB_KEYS |
+                               KEY_WOW64_64KEY, &k);
+        if (r == ERROR_ACCESS_DENIED)
+            r = reg_open_bk(path, KEY_READ | KEY_ENUMERATE_SUB_KEYS, &k);
+        if (r != ERROR_SUCCESS) return 0;
+    }
     if (RegQueryInfoKeyA(k, NULL, NULL, NULL, &n, NULL, NULL, NULL, NULL,
                          NULL, NULL, NULL) != ERROR_SUCCESS) {
         RegCloseKey(k);
@@ -1492,20 +1583,152 @@ static HANDLE g_map;
 static volatile unsigned char* g_view;
 static uint32_t g_seq;
 
-/* "SpfChan_9C21" XOR 0xA7.  12 bytes, no terminator stored. */
+/* "SpfChan_9C21" XOR 0xA7.  12 bytes, no terminator stored.  This is only the
+ * fallback: a normal load negotiates a random suffix through
+ * HKLM\SOFTWARE\RRSpoof\Chan and the service key, so two machines running
+ * this build do not share a section name. */
 static const unsigned char g_name_enc[] = {
     'S' ^ 0xA7, 'p' ^ 0xA7, 'f' ^ 0xA7, 'C' ^ 0xA7,
     'h' ^ 0xA7, 'a' ^ 0xA7, 'n' ^ 0xA7, '_' ^ 0xA7,
     '9' ^ 0xA7, 'C' ^ 0xA7, '2' ^ 0xA7, '1' ^ 0xA7
 };
 
-static int ch_open(void) {
-    char name[64] = "Local\\";
+/* The negotiated suffix is persisted one byte per character, XOR 0xA7, in
+ * %ProgramData%\RRSpoof\chan.dat.  Falls back to the build-time name when the
+ * file is absent (driver loaded by an older build, or a read-only diagnostic
+ * on a machine that never loaded one). */
+#define CHAN_FILE "chan.dat"
+#define CHAN_LEN  12u
+
+static int chan_decode(const unsigned char* raw, size_t n, char* out,
+                       size_t cap) {
+    size_t i;
+    if (!raw || !out || cap < 2) return 0;
+    if (n > CHAN_LEN) n = CHAN_LEN;
+    if (n >= cap) n = cap - 1;
+    for (i = 0; i < n; ++i) {
+        char ch = (char)(raw[i] ^ 0xA7);
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+              (ch >= '0' && ch <= '9') || ch == '_'))
+            return 0;
+        out[i] = ch;
+    }
+    out[n] = 0;
+    return n != 0;
+}
+
+int sp_chan_name(char* out, size_t cap) {
+    char* p;
+    void* d = NULL;
+    size_t n = 0, i;
+    if (!out || cap < 2) return 0;
+    p = sp_progdata_path_ex(CHAN_FILE, 0);
+    if (p && sp_file_read(p, &d, &n) && n && chan_decode(d, n, out, cap)) {
+        free(d);
+        free(p);
+        return 1;
+    }
+    free(d);
+    free(p);
+    n = sizeof g_name_enc;
+    if (n >= cap) n = cap - 1;
+    for (i = 0; i < n; ++i) out[i] = (char)(g_name_enc[i] ^ 0xA7);
+    out[n] = 0;
+    return 1;
+}
+
+int sp_chan_rotate(char* out, size_t cap) {
+    static const char alpha[] =
+        "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    unsigned char raw[CHAN_LEN];
+    char name[CHAN_LEN + 1];
+    char* p;
     unsigned i;
+    if (!out || cap < 2) return 0;
+    sp_random(raw, sizeof raw);
+    for (i = 0; i < CHAN_LEN; ++i) {
+        name[i] = alpha[raw[i] % (sizeof alpha - 1)];
+        raw[i] = (unsigned char)name[i] ^ 0xA7;
+    }
+    name[CHAN_LEN] = 0;
+    /* Drop any view opened before the rotation.  sp_driver_ready() probes the
+     * channel before a load, which maps the name that was current then; keeping
+     * that view would send every later request to a section the new image never
+     * opened, so the load would report a silent channel even though both sides
+     * are healthy.  The next request maps the rotated name instead. */
+    if (g_view) { UnmapViewOfFile((void*)g_view); g_view = NULL; }
+    if (g_map) { CloseHandle(g_map); g_map = NULL; }
+    g_seq = 0;
+    p = sp_progdata_path(CHAN_FILE);
+    /* A failed write is not fatal: the loader still passes this exact suffix
+     * to the driver through the service key for the current load.  Later
+     * processes fall back to the old file, so report it. */
+    if (!p || !sp_file_write(p, raw, sizeof raw))
+        sp_log(SP_LOG_WARN,
+               "channel: cannot persist the section name; only this process "
+               "will reach the image");
+    free(p);
+    _snprintf_s(out, cap, _TRUNCATE, "%s", name);
+    return 1;
+}
+
+void sp_chan_clear(void) {
+    char* p = sp_progdata_path_ex(CHAN_FILE, 0);
+    if (p) DeleteFileA(p);
+    free(p);
+    /* The section is pagefile-backed, and the process that loaded the image
+     * still holds the view it mapped for the load.  Drop it too: after `park`
+     * the image no longer answers, and a kept view would make the next probe
+     * wait out its timeout for a reply that can never come. */
+    if (g_view) { UnmapViewOfFile((void*)g_view); g_view = NULL; }
+    if (g_map) { CloseHandle(g_map); g_map = NULL; }
+    g_seq = 0;
+}
+
+/* Persisted park-mode preference.  The file is a mode marker, not a claim
+ * that the image is currently unloaded: `apply --park` writes it before the
+ * load, `park` leaves it in place, and `apply --no-park` removes it. */
+#define PARK_FILE "park.dat"
+int sp_park_mode_get(void) {
+    char* p = sp_progdata_path_ex(PARK_FILE, 0);
+    int on = 0;
+    if (p && sp_exists(p)) on = 1;
+    free(p);
+    return on;
+}
+
+int sp_park_mode_set(int on) {
+    char* p;
+    int ok = 1;
+    if (!on) {
+        p = sp_progdata_path_ex(PARK_FILE, 0);
+        if (p && sp_exists(p) && !DeleteFileA(p)) ok = 0;
+        free(p);
+        return ok;
+    }
+    p = sp_progdata_path(PARK_FILE);
+    if (!p) return 0;
+    ok = sp_file_write(p, "park", 4);
+    free(p);
+    return ok;
+}
+
+/* Fast Startup keeps the kernel session across a shutdown, so a driver loaded
+ * before "shutdown" is still mapped after the next power-on.  Restart is the
+ * only reliable way to clear a staged module; preflight uses this to say so. */
+int sp_fast_startup(void) {
+    DWORD v = 0;
+    if (!sp_reg_get_dword("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\"
+                          "Power", "HiberbootEnabled", &v))
+        return 0;
+    return v != 0;
+}
+
+static int ch_open(void) {
+    char suffix[64], name[96];
     if (g_view) return 1;
-    for (i = 0; i < sizeof g_name_enc; ++i)
-        name[6 + i] = (char)(g_name_enc[i] ^ 0xA7);
-    name[6 + sizeof g_name_enc] = 0;
+    if (!sp_chan_name(suffix, sizeof suffix)) return 0;
+    _snprintf_s(name, sizeof name, _TRUNCATE, "Local\\%s", suffix);
     g_map = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
                                0, SP_CHANNEL_BYTES, name);
     if (!g_map) return 0;

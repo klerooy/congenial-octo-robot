@@ -21,11 +21,16 @@ static void usage(void) {
 "  audit       read-only list of every game-visible identifier and where it\n"
 "              lives (Unity/Sentry/Kefir/EOS); run before and after apply\n"
 "  residual    read-only report of identifiers that remain hardware-derived\n"
+"  drivers     read-only scan for running known-conflict kernel drivers and\n"
+"              services staged from a user-writable path\n"
 "  consistency read-only report of registry-vs-hardware mismatches (exit 1 if\n"
 "              any; these are what an anti-cheat flags as tampering)\n"
 "  heal        rebuild the SMBIOS cache, BIOS mirror, SystemInformation, CPU\n"
 "              name and disk PnP model from raw hardware (no journal needed)\n"
 "  cycle       restore --force then apply then preflight (post-reboot pass)\n"
+"  rotate      delete the seed and prior-id files; next apply is a new machine\n"
+"              (refuses while any journal is active)\n"
+"  park        unload the park-mode image and delete its service key/file\n"
 "  repair      rebuild the display name from the adapter's real string; for a\n"
 "              journal whose \"original\" is itself a spoof\n"
 "  restore     put every journaled value back\n"
@@ -56,6 +61,10 @@ static void usage(void) {
 "  --no-traces         skip the game analytics/crash/device-id cleanup\n"
 "  --no-gameids        skip the cached Sentry/Unity/EOS/Kefir id reset\n"
 "  --no-hostname       skip the Windows computer name rotation\n"
+"  --pnp               also rewrite the storage bus-reported description\n"
+"                      (opt-in; implies --disk; needs elevation)\n"
+"  --gpt               also replace the GPT DiskGUID on non-system disks\n"
+"                      (opt-in; raw write, reversible from the journal)\n"
 "  --winid             only the Windows identity vector\n"
 "  --stealth           skip the ProcessorNameString mirror so the registry\n"
 "                      CPU name agrees with CPUID (on by default)\n"
@@ -73,6 +82,16 @@ static void usage(void) {
 "  --no-driver         registry-only fallback: the disk IOCTL, physical SMBIOS\n"
 "                      table and TPM stay real (mismatch vectors)\n"
 "  --driver            alias for --kernel\n"
+"  --park              load the image, apply the vectors, then unload it so no\n"
+"                      staged module is visible to EAC at launch (the disk\n"
+"                      IOCTL/TPM replies become real; registry stays spoofed).\n"
+"                      Persisted: cycle/preflight use the same mode\n"
+"  --no-park           leave the image resident (default); clears the marker\n"
+"  --allow-resident    preflight: do not fail on a still-mapped staged module\n"
+"  --new-id            apply: rotate the persistent seed first (fresh identity;\n"
+"                      same as running `rotate` before apply)\n"
+"  --keep-progress     traces: keep player_prefs/settings progress files\n"
+"  --deep-traces       traces: also purge the local Steam userdata copy\n"
 "  --gui               open the GUI\n"
 "  -h, --help          this text\n");
 }
@@ -88,6 +107,7 @@ int sp_cli_main(int argc, char** argv) {
     SP_CTX c;
     const char* action = NULL;
     int i;
+    int want_park = -1;         /* -1: keep the persisted mode */
 
     if (wants_help(argc, argv)) { usage(); return 0; }
     sp_engine_defaults(&c);
@@ -109,6 +129,14 @@ int sp_cli_main(int argc, char** argv) {
         else if (!strcmp(a, "--no-traces")) c.vectors &= ~VEC_TRACES;
         else if (!strcmp(a, "--no-gameids")) c.vectors &= ~VEC_GAMEIDS;
         else if (!strcmp(a, "--no-hostname")) c.vectors &= ~VEC_HOSTNAME;
+        else if (!strcmp(a, "--pnp")) {
+            c.vectors |= VEC_PNP | VEC_DISK;
+            c.kernel = 1;
+            c.no_driver = 0;
+        }
+        else if (!strcmp(a, "--no-pnp")) c.vectors &= ~VEC_PNP;
+        else if (!strcmp(a, "--gpt")) c.vectors |= VEC_GPT;
+        else if (!strcmp(a, "--no-gpt")) c.vectors &= ~VEC_GPT;
         else if (!strcmp(a, "--winid")) c.vectors = VEC_WINID;
         else if (!strcmp(a, "--stealth")) c.stealth = 1;
         else if (!strcmp(a, "--machine-sid")) { c.machine_sid = 1; c.vectors |= VEC_MACHINE_SID; }
@@ -130,6 +158,12 @@ int sp_cli_main(int argc, char** argv) {
             c.kernel = 0;
             c.no_driver = 1;
         }
+        else if (!strcmp(a, "--park")) { c.park = 1; want_park = 1; }
+        else if (!strcmp(a, "--no-park")) { c.park = 0; want_park = 0; }
+        else if (!strcmp(a, "--allow-resident")) c.allow_resident = 1;
+        else if (!strcmp(a, "--new-id")) c.new_id = 1;
+        else if (!strcmp(a, "--keep-progress")) c.keep_progress = 1;
+        else if (!strcmp(a, "--deep-traces")) c.deep_traces = 1;
         else if (!strcmp(a, "--gui")) return sp_gui_run();
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); return 0; }
         else if (a[0] != '-') {
@@ -148,7 +182,18 @@ int sp_cli_main(int argc, char** argv) {
         !strcmp(action, "verify") || !strcmp(action, "preflight") ||
         !strcmp(action, "residual") || !strcmp(action, "consistency") ||
         !strcmp(action, "status") || !strcmp(action, "stat") ||
+        !strcmp(action, "drivers") ||
         !strcmp(action, "dump") || !strcmp(action, "selftest"));
+
+    /* An explicit --park/--no-park changes the persisted mode, so the logon
+     * `cycle` and a later bare `preflight` agree with the apply that set it. */
+    if (want_park >= 0 && !c.dry_run) {
+        c.park = want_park;
+        if (!sp_park_mode_set(want_park))
+            sp_log(SP_LOG_WARN,
+                   "park: cannot %s the mode marker; this process uses the flag "
+                   "but cycle/preflight will not", want_park ? "set" : "clear");
+    }
 
     if (!strcmp(action, "selftest")) return sp_engine_selftest() ? 0 : 1;
     if (!strcmp(action, "status")) {
@@ -179,23 +224,36 @@ int sp_cli_main(int argc, char** argv) {
                 sp_log(SP_LOG_WARN,
                        "vehicle: %s is still resident - the game will ask to "
                        "unload it; reboot before launching", rv);
+            if (sp_resident_self(rv, sizeof rv))
+                sp_log(SP_LOG_WARN,
+                       "module: staged %s is still mapped; run `park` or %s "
+                       "before launching", rv,
+                       sp_fast_startup()
+                           ? "Restart (Fast Startup preserves the kernel across "
+                             "Shutdown, so a power cycle will not clear it)"
+                           : "reboot");
         }
+        (void)sp_driver_conflict_report();
         sp_log(SP_LOG_INFO,
                "journals: disk=%d firmware=%d biosreg=%d nic=%d gpu=%d "
-               "monitor=%d winid=%d volume=%d tpm=%d extra=%d hostname=%d",
+               "monitor=%d winid=%d volume=%d tpm=%d extra=%d hostname=%d "
+               "gpt=%d pnp=%d",
                sp_journal_exists(JV_DISK), sp_journal_exists(JV_SMBIOS),
                sp_journal_exists(JV_BIOSREG), sp_journal_exists(JV_NIC),
                sp_journal_exists(JV_GPU), sp_journal_exists(JV_MONITOR),
                sp_journal_exists(JV_WINID), sp_journal_exists(JV_VOLUME),
                sp_journal_exists(JV_TPM), sp_journal_exists(JV_EXTRA),
-               sp_journal_exists(JV_HOSTNAME));
+               sp_journal_exists(JV_HOSTNAME), sp_journal_exists(JV_GPT),
+               sp_journal_exists(JV_PNP));
         return 0;
     }
     if (!strcmp(action, "driver")) {
         char dir[MAX_PATH];
         sp_exe_dir(dir, sizeof dir);
-        return sp_driver_load(dir, 1) ? 0 : 1;
+        return sp_driver_load(dir, 1, c.park) ? 0 : 1;
     }
+    if (!strcmp(action, "park")) return sp_driver_park() ? 0 : 1;
+    if (!strcmp(action, "rotate")) return sp_engine_rotate(&c) ? 0 : 1;
     if (!strcmp(action, "stat") || !strcmp(action, "dump")) {
         SP_REP rep;
         if (!sp_driver_ready()) {
@@ -253,6 +311,12 @@ int sp_cli_main(int argc, char** argv) {
     if (!strcmp(action, "preflight")) return sp_engine_preflight(&c) ? 0 : 1;
     if (!strcmp(action, "residual")) {
         sp_engine_residual_report(&c);
+        return 0;
+    }
+    if (!strcmp(action, "drivers")) {
+        int n = sp_driver_conflict_report();
+        sp_log(n ? SP_LOG_WARN : SP_LOG_OK,
+               "drivers: scan complete - %d active conflict(s)", n);
         return 0;
     }
     if (!strcmp(action, "consistency"))
