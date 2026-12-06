@@ -83,8 +83,9 @@ static void usage(void) {
 "                      table and TPM stay real (mismatch vectors)\n"
 "  --driver            alias for --kernel\n"
 "  --park              load the image, apply the vectors, then unload it so no\n"
-"                      staged module is visible to EAC at launch (the disk\n"
-"                      IOCTL/TPM replies become real; registry stays spoofed).\n"
+"                      staged module is visible to EAC at launch (the cached\n"
+"                      disk descriptor keeps the new identity via the pool\n"
+"                      patch; TPM replies become real; registry stays spoofed).\n"
 "                      Persisted: cycle/preflight use the same mode\n"
 "  --no-park           leave the image resident (default); clears the marker\n"
 "  --allow-resident    preflight: do not fail on a still-mapped staged module\n"
@@ -252,7 +253,14 @@ int sp_cli_main(int argc, char** argv) {
         sp_exe_dir(dir, sizeof dir);
         return sp_driver_load(dir, 1, c.park) ? 0 : 1;
     }
-    if (!strcmp(action, "park")) return sp_driver_park() ? 0 : 1;
+    if (!strcmp(action, "park")) {
+        int parked = sp_driver_park();
+        int bad = sp_disk_park_report();
+        if (!parked) return 1;
+        /* The image is gone either way; a reverted descriptor is a distinct,
+         * non-fatal condition so a caller never reports it as "still mapped". */
+        return bad > 0 ? 2 : 0;
+    }
     if (!strcmp(action, "rotate")) return sp_engine_rotate(&c) ? 0 : 1;
     if (!strcmp(action, "stat") || !strcmp(action, "dump")) {
         SP_REP rep;

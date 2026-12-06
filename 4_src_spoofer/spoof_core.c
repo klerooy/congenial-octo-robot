@@ -1847,6 +1847,27 @@ int sp_chan_tpm(const SP_TPM_HDR* hdr, SP_REP* rep, int timeout_ms) {
                     sizeof local, 0, timeout_ms, rep);
 }
 
+/* Same rule set as sp_chan_disk, but the driver patches the storage stack's
+ * cached copies instead of arming the IRP hook.  This is the vector that keeps
+ * the descriptor spoofed after park unloads the image. */
+int sp_chan_disk_ram(const SP_RULE* rules, uint32_t count, SP_REP* rep,
+                     int timeout_ms) {
+    unsigned char* data;
+    uint32_t bytes;
+    SP_DISK_HDR local;
+    if (!ch_open()) return 0;
+    if (!count || count > SP_MAX_DISKS) return 0;
+    bytes = (uint32_t)sizeof(SP_DISK_HDR) + count * (uint32_t)sizeof(SP_RULE);
+    if (bytes > SP_DATA_MAX) return 0;
+    memset(&local, 0, sizeof local);
+    local.count = count;
+    local.enabled = 1;
+    data = (unsigned char*)g_view + SP_OFF_DATA;
+    memcpy(data, &local, sizeof local);
+    memcpy(data + sizeof local, rules, count * sizeof(SP_RULE));
+    return send_req(SP_OP_DISK_RAM, count, 0, bytes, 0, timeout_ms, rep);
+}
+
 int sp_chan_stop(void) {
     SP_REP rep;
     return send_req(SP_OP_STOP, 0, 0, 0, 0, 1000, &rep);

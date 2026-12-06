@@ -49,6 +49,10 @@ void ObMakeTemporaryObject(void* object);
 
 u64 __rdtsc(void);
 #pragma intrinsic(__rdtsc)
+u64 __readcr3(void);
+#pragma intrinsic(__readcr3)
+u64 __readcr4(void);
+#pragma intrinsic(__readcr4)
 void _ReadWriteBarrier(void);
 #pragma intrinsic(_ReadWriteBarrier)
 
@@ -72,6 +76,7 @@ static u32 rep_magic(void) { return REP_ENC ^ WIRE_KEY; }
 #define OP_TPM    0x03u
 #define OP_STAT   0x04u
 #define OP_UNLOAD 0x05u
+#define OP_DISK_RAM 0x06u
 #define OP_STOP   0xFEu
 
 /* Reported in REP.reserved on PING.  Defined once in the shared header so the
@@ -87,6 +92,8 @@ static u32 rep_magic(void) { return REP_ENC ^ WIRE_KEY; }
 #define ST_DISK_OK     0x70u
 #define ST_DISK_NODRV  0x71u
 #define ST_DISK_NOADM  0x72u
+#define ST_DISK_RAM_OK 0x73u
+#define ST_DISK_RAM_NONE 0x74u
 #define ST_TPM_OK      0x80u
 #define ST_TPM_NODRV   0x81u
 #define ST_TPM_NOADM   0x82u
@@ -146,6 +153,7 @@ typedef struct { LIST_LINKS List; WORKER_ROUTINE WorkerRoutine; void* Parameter;
 #define DEV_DRVOBJ   0x08
 #define DEV_REFCNT   0x04
 #define DEV_ATTACHED 0x18
+#define DEV_EXT      0x40
 #define DRV_DEVLIST  0x08
 #define DRV_FLAGS    0x10
 #define DRV_START    0x18
@@ -242,13 +250,41 @@ __declspec(dllimport) ntstatus ObReferenceObjectByPointer(void* obj, u32 access,
                                                            void* type, u8 mode);
 __declspec(dllimport) ntstatus ZwUnloadDriver(USTR* path);
 __declspec(dllimport) void*    MmGetSystemRoutineAddress(USTR* name);
+__declspec(dllimport) void*    ExAllocatePoolWithTag(u32 type, u64 size, u32 tag);
+__declspec(dllimport) ntstatus NtQuerySystemInformation(u32 cls, void* info,
+                                                        u32 len, u32* ret);
 __declspec(dllimport) void*    IoGetAttachedDeviceReference(void* dev);
+__declspec(dllimport) void*    IoGetDeviceAttachmentBaseRef(void* dev);
 __declspec(dllimport) void*    RtlPcToFileHeader(void* pc, void** base);
 __declspec(dllimport) u64      RtlCompareMemory(const void* a, const void* b, u64 n);
 __declspec(dllimport) void*    MmMapIoSpace(PA pa, u64 size, u32 protect);
 __declspec(dllimport) void     MmUnmapIoSpace(void* base, u64 size);
 __declspec(dllimport) PM_RANGE* MmGetPhysicalMemoryRanges(void);
 __declspec(dllimport) u8       MmIsAddressValid(void* va);
+/* Writable alias for a read-only page.  Building an MDL over the live buffer
+ * and mapping it again yields a fresh writable system-PTE alias of the same
+ * physical page, so the store never depends on the original PTE's RW bit and
+ * never touches CR0 (whose write faults on this platform). */
+__declspec(dllimport) void*    IoAllocateMdl(void* va, u32 len, u8 secondary,
+                                             u8 charge_quota, void* irp);
+__declspec(dllimport) void     MmBuildMdlForNonPagedPool(void* mdl);
+__declspec(dllimport) void*    MmMapLockedPagesSpecifyCache(void* mdl, u32 access,
+                                                            u32 cache,
+                                                            void* requested,
+                                                            u8 bugcheck,
+                                                            u32 priority);
+__declspec(dllimport) void     MmUnmapLockedPages(void* base, void* mdl);
+__declspec(dllimport) void     IoFreeMdl(void* mdl);
+
+/* Safe read of an arbitrary kernel virtual range.  Unlike a plain
+ * dereference, MmCopyMemory returns an error instead of bugchecking when the
+ * page is absent or the allocation is freed mid-scan (0x50 live-lock we hit
+ * in the first pool sweep). */
+typedef union { void* VirtualAddress; PA PhysicalAddress; } MM_COPY_ADDRESS;
+#define MM_COPY_MEMORY_PHYSICAL 0x1u
+#define MM_COPY_MEMORY_VIRTUAL 0x2u
+__declspec(dllimport) ntstatus MmCopyMemory(void* target, MM_COPY_ADDRESS src,
+                                            u64 len, u32 flags, u64* got);
 
 __declspec(dllimport) ntstatus ZwOpenSection(void** handle, u32 access, OBJ* oa);
 __declspec(dllimport) ntstatus ZwMapViewOfSection(void* section, void* process,
@@ -819,6 +855,7 @@ static u64      g_disk_pend;    /* queries that returned STATUS_PENDING       */
 static u64      g_disk_err;     /* queries that returned an error             */
 static u64      g_disk_done;    /* reply rewrites run from the completion      */
 static RULE     g_rules[16];
+static RULE     g_ram_rules[16];
 static u32      g_rule_count;
 
 static ntstatus disk_control(void* dev, void* irp);
@@ -1160,6 +1197,497 @@ static void unhook_disk(void) {
     zero(g_dhooks, sizeof g_dhooks);
     g_dhook_count = 0;
     g_disk_hooked = 0;
+}
+
+/* ---- persistent disk identity (RAM patch) ------------------------------ */
+/* Park mode unloads this image, so the IRP hook above cannot survive into the
+ * game session.  The strings EAC reads are not produced by classpnp on every
+ * call, though: the storage stack keeps cached copies inside pool memory
+ * (classpnp's device descriptor, storport's RAID unit extension, the miniport
+ * inquiry/identify buffers, and whatever else points at them).  Patch those
+ * copies in place before park.  They are ordinary pool memory, so the edit
+ * outlives the unload and no image remains for an anti-cheat to name.
+ *
+ * Enumeration is deliberately redundant: the device-object chain is walked
+ * from every \Device\HarddiskN\DR0, each device extension and the pool buffers
+ * it points at are scanned, and SystemBigPoolInformation supplies allocations
+ * that are not reachable from the chain.  The replacement only fires on an
+ * exact, token-bounded ASCII/UTF-16 run of the recorded original, so a random
+ * binary field is not touched. */
+#define RAM_PAGE        0x1000u
+#define RAM_EXT_WINDOW  0x10000u
+#define RAM_PTR_WINDOW  0x2000u
+#define RAM_BUF_WINDOW  0x8000u
+#define RAM_RANGE_CAP   0x4000000u
+#define RAM_MAX_TARGETS 512u
+#define RAM_MAX_PAIRS   96u
+#define RAM_MAX_SEEN    640u
+#define RAM_MIN_LEN     6u
+#define RAM_POOL_MIN    0x40u
+#define RAM_POOL_MAX_ALLOC 0x40000u
+#define RAM_POOL_BUDGET 0x10000000u
+#define RAM_TAG         0x64535252u     /* 'RRdS' */
+
+typedef struct {
+    u32 len;                /* bytes, both encodings                       */
+    u8  wide;               /* 1: oldb/newb are UTF-16LE                    */
+    u8  oldb[192];
+    u8  newb[192];
+} RAM_PAIR;
+
+typedef struct {
+    RAM_PAIR pairs[RAM_MAX_PAIRS];
+    u32 npairs;
+    u32 maxlen;
+    u32 target;
+    u64  hits;
+    u64  bytes;
+    u64  ro_skip;
+    u64  ro_write;
+    u64  seen[RAM_MAX_SEEN];
+    u32 nseen;
+} RAM_SCAN;
+
+static RAM_SCAN g_ram;
+
+/* One page plus enough look-ahead to catch a string that straddles a page
+ * boundary.  The private copy is the only thing the matcher reads, so the live
+ * range is touched solely through ram_safe_read/ram_write_ok below. */
+static u8 g_ram_page[RAM_PAGE + 0x400];
+
+static u32 ram_safe_read(void* dst, u64 src, u32 n) {
+    MM_COPY_ADDRESS a;
+    u64 got = 0;
+    if (!dst || !n) return 0;
+    a.VirtualAddress = (void*)src;
+    if (!NT_SUCCESS(MmCopyMemory(dst, a, n, MM_COPY_MEMORY_VIRTUAL, &got)))
+        return (u32)got;
+    return (u32)got;
+}
+
+static int ram_kva(u64 p) {
+    return p >= 0xFFFF800000000000ull && p < 0xFFFFFFFFFFFFFFFFull;
+}
+static int ram_alnum(u32 c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z');
+}
+
+/* Token boundaries keep a short replacement (a firmware revision, say) from
+ * landing inside an unrelated alphanumeric field in the same buffer. */
+static int ram_bounded(const u8* p, u32 pos, u32 n, u32 span, int wide) {
+    if (wide) {
+        if (pos >= 2) {
+            u16 c = *(const u16*)(p - 2);
+            if (!(c >> 8) && ram_alnum(c & 0xFF)) return 0;
+        }
+        if (pos + n + 2 <= span) {
+            u16 c = *(const u16*)(p + n);
+            if (!(c >> 8) && ram_alnum(c & 0xFF)) return 0;
+        }
+        return 1;
+    }
+    if (pos > 0 && ram_alnum(p[-1])) return 0;
+    if (pos + n < span && ram_alnum(p[n])) return 0;
+    return 1;
+}
+
+/* MmCopyMemory reads through a read-only PTE without complaint, but a plain
+ * store to the same page raises bugcheck 0xBE (attempted write to read-only
+ * memory) before any SEH handler can run.  The storage stack keeps some of its
+ * copies in read-only pages (mapped views, image data), so the shadow write
+ * must ask the hardware first.  Walk the live page tables through CR3 and
+ * report the leaf state: 2 when present and writable, 1 when present but
+ * read-only, 0 when not present or the walk failed.  Every frame read here was
+ * reached through a present parent entry, so the physical read cannot touch an
+ * invalid page. */
+static int ram_pte_state(u64 va, int* large) {
+    u64 cr3, table, entry;
+    u32 levels = 4, shift = 39, i;
+    MM_COPY_ADDRESS a;
+    u64 got;
+    if (large) *large = 0;
+    if (!ram_kva(va)) return 0;
+    cr3 = __readcr3() & 0x000FFFFFFFFFF000ull;
+    /* CR4.LA57 selects five-level paging; the walk then starts at bit 48. */
+    if (__readcr4() & (1ull << 12)) { levels = 5; shift = 48; }
+    table = cr3;
+    for (i = 0; i < levels; ++i) {
+        u64 at = table + (u64)((va >> shift) & 0x1FF) * 8;
+        got = 0;
+        a.PhysicalAddress.LowPart = (u32)at;
+        a.PhysicalAddress.HighPart = (long)(at >> 32);
+        if (!NT_SUCCESS(MmCopyMemory(&entry, a, 8, MM_COPY_MEMORY_PHYSICAL,
+                                     &got)) || got != 8)
+            return 0;
+        if (!(entry & 1)) return 0;              /* not present / transition */
+        if (i + 1 == levels) return (entry & 2) ? 2 : 1;
+        if (entry & 0x80) {                      /* 1G/2M leaf */
+            if (large) *large = 1;
+            return (entry & 2) ? 2 : 1;
+        }
+        table = entry & 0x000FFFFFFFFFF000ull;
+        shift -= 9;
+    }
+    return 0;
+}
+
+/* Return the store decision for a live range: RAM_W_OK when both ends are
+ * writable, RAM_W_RO when present but read-only, RAM_W_BAD when unmapped.  The
+ * snapshot proved the range readable a moment ago; a freed large-page
+ * allocation can still lose its mapping between the copy and the store, and a
+ * direct write to an unmapped page is a bugcheck.  *large is set when either
+ * end sits in a 1G/2M page: an MDL built over such a range would resolve the
+ * wrong frame, so the caller leaves it alone. */
+#define RAM_W_BAD 0
+#define RAM_W_RO  1
+#define RAM_W_OK  2
+static int ram_write_state(u8* p, u32 n, int* large) {
+    u8 tmp[1];
+    u64 got = 0;
+    MM_COPY_ADDRESS a;
+    int s1, s2, l1 = 0, l2 = 0;
+    if (large) *large = 0;
+    if (!p || !n) return RAM_W_BAD;
+    a.VirtualAddress = p;
+    if (!NT_SUCCESS(MmCopyMemory(tmp, a, 1, MM_COPY_MEMORY_VIRTUAL, &got)) ||
+        got != 1)
+        return RAM_W_BAD;
+    a.VirtualAddress = p + n - 1;
+    got = 0;
+    if (!NT_SUCCESS(MmCopyMemory(tmp, a, 1, MM_COPY_MEMORY_VIRTUAL, &got)) ||
+        got != 1)
+        return RAM_W_BAD;
+    s1 = ram_pte_state((u64)p, &l1);
+    s2 = ram_pte_state((u64)(p + n - 1), &l2);
+    if (!s1 || !s2) return RAM_W_BAD;
+    if (large) *large = (l1 || l2);
+    return (s1 == 2 && s2 == 2) ? RAM_W_OK : RAM_W_RO;
+}
+
+/* A present read-only page below the kernel image has no file backing: it is a
+ * pool or system-PTE page the storage stack mapped read-only (an MDL view, a
+ * cached inquiry buffer).  Toggling CR0.WP used to make such a page writable,
+ * but that write faults on this platform, so map the same physical page through
+ * an MDL and write the writable alias instead: the store updates the shared
+ * page, so the storage stack's own view sees the new bytes - this is exactly
+ * the copy that survives park, when the IRP hook is unloaded.  Pages at or
+ * above the image base are loaded-module mappings; writing those would dirty
+ * the mapped file, so they are refused.  Every failure path returns 0 (the
+ * caller counts a skip), so a page that cannot be aliased never bugchecks. */
+#define RAM_IMAGE_BASE 0xFFFFF80000000000ull
+#define RAM_KERNEL_MODE 0u
+#define RAM_MM_CACHED   1u
+#define RAM_PAGE_PRIO   0x10u
+static int ram_force_write(u8* dst, const u8* src, u32 n) {
+    void* mdl;
+    u8* map;
+    if (!dst || !src || !n || (u64)dst + n > RAM_IMAGE_BASE) return 0;
+    mdl = IoAllocateMdl(dst, n, 0, 0, 0);
+    if (!mdl) return 0;
+    MmBuildMdlForNonPagedPool(mdl);
+    map = (u8*)MmMapLockedPagesSpecifyCache(mdl, RAM_KERNEL_MODE, RAM_MM_CACHED,
+                                            0, 0, RAM_PAGE_PRIO);
+    if (!map) {
+        IoFreeMdl(mdl);
+        return 0;
+    }
+    /* The alias must describe the same physical page before we trust it with a
+     * store; a wrong frame from an unexpected mapping would otherwise corrupt
+     * unrelated memory. */
+    if (RtlCompareMemory(map, dst, n) != n) {
+        MmUnmapLockedPages(map, mdl);
+        IoFreeMdl(mdl);
+        return 0;
+    }
+    copy(map, src, n);
+    MmUnmapLockedPages(map, mdl);
+    IoFreeMdl(mdl);
+    return 1;
+}
+
+/* Match against the private snapshot and mirror each replacement into the
+ * live page.  Only the mirror is re-checked: the matcher never dereferences
+ * candidate memory. */
+static u32 ram_replace(RAM_SCAN* s, u8* snap, u8* live, u32 span,
+                       const RAM_PAIR* q) {
+    u32 pos = 0, hits = 0;
+    u32 step = q->wide ? 2 : 1;
+    if (!snap || span < q->len + 2) return 0;
+    while (pos + q->len + step <= span) {
+        u8* p = snap + pos;
+        if (p[0] == q->oldb[0] && (!q->wide || p[1] == 0) &&
+            RtlCompareMemory(p, q->oldb, q->len) == q->len &&
+            ram_bounded(p, pos, q->len, span, q->wide)) {
+            copy(p, q->newb, q->len);
+            if (live) {
+                int large = 0;
+                int st = ram_write_state(live + pos, q->len, &large);
+                if (st == RAM_W_OK) {
+                    copy(live + pos, q->newb, q->len);
+                    ++hits;
+                } else if (st == RAM_W_RO && !large &&
+                           ram_force_write(live + pos, q->newb, q->len)) {
+                    ++hits;
+                    ++s->ro_write;
+                } else {
+                    ++s->ro_skip;
+                }
+            }
+            pos += q->len;
+        } else {
+            pos += step;
+        }
+    }
+    return hits;
+}
+
+/* Scan one range in page-sized chunks, aligned to real page boundaries so a
+ * chunk can never read past a page that was not part of the copy.  A chunk
+ * that ends on a boundary carries a short look-ahead into the next page so a
+ * string that straddles the boundary is still found. */
+static void ram_range(RAM_SCAN* s, u8* base, u32 size) {
+    u64 cur, end;
+    if (!base || !size) return;
+    if (size > RAM_RANGE_CAP) size = RAM_RANGE_CAP;
+    ++s->target;
+    cur = (u64)base;
+    end = cur + size;
+    while (cur < end) {
+        u64 page_end = (cur & ~(u64)(RAM_PAGE - 1)) + RAM_PAGE;
+        u64 stop = page_end < end ? page_end : end;
+        u32 span = (u32)(stop - cur);
+        u32 look = 0, got, i;
+        if (s->maxlen > 1 && page_end < end) {
+            u64 avail = end - page_end;
+            look = s->maxlen - 1;
+            if ((u64)look > avail) look = (u32)avail;
+        }
+        got = ram_safe_read(g_ram_page, cur, span + look);
+        if (got) {
+            s->bytes += span;
+            for (i = 0; i < s->npairs; ++i)
+                s->hits += ram_replace(s, g_ram_page, (u8*)cur, got,
+                                       &s->pairs[i]);
+        }
+        cur = stop;
+    }
+}
+
+static void ram_pair_add(RAM_SCAN* s, const u8* oldb, const u8* newb,
+                         u32 n, int wide) {
+    RAM_PAIR* p;
+    u32 i;
+    if (!n || n < RAM_MIN_LEN || s->npairs >= RAM_MAX_PAIRS) return;
+    p = &s->pairs[s->npairs++];
+    p->wide = (u8)(wide ? 1 : 0);
+    if (wide) {
+        if (n * 2 > sizeof p->oldb) { --s->npairs; return; }
+        p->len = n * 2;
+        for (i = 0; i < n; ++i) {
+            p->oldb[i * 2] = oldb[i];
+            p->oldb[i * 2 + 1] = 0;
+            p->newb[i * 2] = newb[i];
+            p->newb[i * 2 + 1] = 0;
+        }
+    } else {
+        if (n > sizeof p->oldb) { --s->npairs; return; }
+        p->len = n;
+        copy(p->oldb, oldb, n);
+        copy(p->newb, newb, n);
+    }
+    if (p->len > s->maxlen) s->maxlen = p->len;
+}
+
+/* Follow pool pointers found in the first RAM_PTR_WINDOW bytes of a buffer and
+ * scan the targets too.  This reaches the descriptor/NVMe buffers that the
+ * extension only references. */
+static void ram_tree(RAM_SCAN* s, u64 addr, u32 size, u32 depth) {
+    u32 i, follow;
+    if (!addr || !size || depth > 3 || s->target >= RAM_MAX_TARGETS) return;
+    for (i = 0; i < s->nseen; ++i) {
+        u64 d = addr > s->seen[i] ? addr - s->seen[i] : s->seen[i] - addr;
+        if (d < 0x40) return;
+    }
+    if (s->nseen < RAM_MAX_SEEN) s->seen[s->nseen++] = addr;
+    ram_range(s, (u8*)addr, size);
+    /* The first-level target is a device extension: the miniport's identify
+     * buffer pointer can sit anywhere in it, not just in the first two pages,
+     * so follow pointers across the whole window there.  Deeper targets are
+     * ordinary buffers, where the first pages are enough and unlimited
+     * following would multiply the walk. */
+    follow = (depth == 0 && size > RAM_PTR_WINDOW) ? size : RAM_PTR_WINDOW;
+    if (follow > size) follow = size;
+    for (i = 0; i + 8 <= follow; i += 8) {
+        u64 q = 0;
+        if (s->target >= RAM_MAX_TARGETS) break;
+        if (ram_safe_read(&q, addr + i, 8) != 8) break;
+        if (!ram_kva(q) || (q & 7)) continue;
+        if (q >= addr && q < addr + 0x2000) continue;
+        ram_tree(s, q, RAM_BUF_WINDOW, depth + 1);
+    }
+}
+
+/* Every device object above the storage PDO (partmgr, disk/classpnp and any
+ * vendor filter) keeps its extension in pool; walk up from each named disk. */
+static void ram_storage_stack(RAM_SCAN* s) {
+    u32 idx;
+    for (idx = 0; idx < 16 && s->target < RAM_MAX_TARGETS; ++idx) {
+        wchar name[64];
+        USTR us;
+        void* file = 0;
+        void* dev = 0;
+        void* cur;
+        u32 p = 0, n = 0, guard;
+        char num[4];
+        u32 v = idx;
+
+        put_ascii(name, &p, "\\Device\\Harddisk");
+        do { num[n++] = (char)('0' + (v % 10)); v /= 10; } while (v);
+        while (n) name[p++] = (wchar)num[--n];
+        put_ascii(name, &p, "\\DR0");
+        name[p] = 0;
+
+        us.Length = (u16)(wlen(name) * 2);
+        us.MaximumLength = us.Length;
+        us.Buffer = name;
+        if (!NT_SUCCESS(IoGetDeviceObjectPointer(&us, 0x80, &file, &dev)) ||
+            !dev) {
+            if (file) ObfDereferenceObject(file);
+            continue;
+        }
+        /* The inquiry/identify cache that classpnp rebuilds the live descriptor
+         * from lives in the miniport unit extension attached *below* the disk
+         * FDO.  AttachedDevice only walks up into partmgr and the volume, so
+         * reach the attachment base first and scan its extension with highest
+         * priority; otherwise the FDO's many pointer fields can exhaust the
+         * target budget before the cache below is ever touched. */
+        {
+            void* base = IoGetDeviceAttachmentBaseRef(dev);
+            if (base) {
+                void* bext = *(void**)((u8*)base + DEV_EXT);
+                if (bext) ram_tree(s, (u64)bext, RAM_EXT_WINDOW, 0);
+                ObfDereferenceObject(base);
+            }
+        }
+        cur = dev;
+        for (guard = 0; cur && guard < 16; ++guard) {
+            void* ext = *(void**)((u8*)cur + DEV_EXT);
+            if (ext) ram_tree(s, (u64)ext, RAM_EXT_WINDOW, 0);
+            cur = *(void**)((u8*)cur + DEV_ATTACHED);
+        }
+        if (file) ObfDereferenceObject(file);
+    }
+}
+
+/* Big-pool allocations that the device chain does not reach.  The table is
+ * parsed defensively: the entry array is 8-byte aligned in current builds but
+ * the count is only trusted when the first address looks like a page-aligned
+ * kernel pointer. */
+typedef struct { u64 addr; u64 size; u32 tag; u32 pad; } BIGPOOL_ENT;
+
+static void ram_big_pool(RAM_SCAN* s) {
+    u32 cap = 1u << 20, tries, need = 0;
+    u8* buf = 0;
+    ntstatus st = 0;
+    for (tries = 0; tries < 4; ++tries) {
+        if (buf) ExFreePool(buf);
+        buf = (u8*)ExAllocatePoolWithTag(0, cap, RAM_TAG);
+        if (!buf) buf = (u8*)ExAllocatePoolWithTag(1, cap, RAM_TAG);
+        if (!buf) return;
+        need = 0;
+        st = NtQuerySystemInformation(0x42 /* SystemBigPoolInformation */,
+                                      buf, cap, &need);
+        if (st != (ntstatus)0xC0000004) break;
+        if (need <= cap) cap = cap * 2;
+        else cap = need + 0x10000u;
+        if (cap > 0x4000000u) cap = 0x4000000u;
+    }
+    if (buf && NT_SUCCESS(st)) {
+        u32 count = *(u32*)buf;
+        u32 i, max, hdr = 8;
+        BIGPOOL_ENT* e = (BIGPOOL_ENT*)(buf + hdr);
+        if (!count || !ram_kva(e->addr) || (e->addr & 0xFFF)) {
+            hdr = 4;
+            e = (BIGPOOL_ENT*)(buf + hdr);
+        }
+        max = cap > hdr ? (cap - hdr) / (u32)sizeof(BIGPOOL_ENT) : 0;
+        if (!count || count > max) count = max;
+        if (!count || !ram_kva(e->addr) || (e->addr & 0xFFF)) count = 0;
+        if (count > 200000u) count = 200000u;
+        for (i = 0; i < count; ++i) {
+            u64 a = e[i].addr & ~0xFFFull;
+            u64 z = e[i].size;
+            if (!ram_kva(a) || z < RAM_POOL_MIN || z > RAM_POOL_MAX_ALLOC)
+                continue;
+            if (a >= (u64)buf && a < (u64)buf + cap) continue;
+            if (s->bytes >= RAM_POOL_BUDGET) break;
+            ram_range(s, (u8*)a, (u32)z);
+        }
+    }
+    if (buf) ExFreePool(buf);
+}
+
+/* ATA IDENTIFY DEVICE stores text fields as 16-bit big-endian words, so in
+ * little-endian memory every character pair is swapped ("98TB" -> "89BT").
+ * The miniport's cached identify buffer therefore holds the serial/model/fw in
+ * that form, while classpnp's normalized descriptor is plain ASCII.  Adding the
+ * swapped pair lets the sweep reach the actual source the port re-reads after
+ * park, not just the classpnp copy that the live IOCTL never consults. */
+static void ram_pair_add_swapped(RAM_SCAN* s, const u8* oldb, const u8* newb,
+                                 u32 n) {
+    u8 o[192], w[192];
+    u32 i;
+    if (!n || n > sizeof o) return;
+    for (i = 0; i + 1 < n; i += 2) {
+        o[i] = oldb[i + 1];
+        o[i + 1] = oldb[i];
+        w[i] = newb[i + 1];
+        w[i + 1] = newb[i];
+    }
+    if (n & 1) {
+        o[n - 1] = oldb[n - 1];
+        w[n - 1] = newb[n - 1];
+    }
+    ram_pair_add(s, o, w, n, 0);
+}
+
+static ntstatus do_disk_ram(const RULE* rules, u32 n, REP* r) {
+    u32 i;
+    zero(&g_ram, sizeof g_ram);
+    for (i = 0; i < n; ++i) {
+        const RULE* x = &rules[i];
+        ram_pair_add(&g_ram, x->old_serial, x->new_serial, x->serial_len, 0);
+        ram_pair_add(&g_ram, x->old_serial, x->new_serial, x->serial_len, 1);
+        ram_pair_add_swapped(&g_ram, x->old_serial, x->new_serial,
+                             x->serial_len);
+        ram_pair_add(&g_ram, x->old_model, x->new_model, x->model_len, 0);
+        ram_pair_add(&g_ram, x->old_model, x->new_model, x->model_len, 1);
+        ram_pair_add_swapped(&g_ram, x->old_model, x->new_model, x->model_len);
+        ram_pair_add(&g_ram, x->old_rev, x->new_rev, x->rev_len, 0);
+        ram_pair_add(&g_ram, x->old_rev, x->new_rev, x->rev_len, 1);
+        ram_pair_add_swapped(&g_ram, x->old_rev, x->new_rev, x->rev_len);
+    }
+    if (!g_ram.npairs) {
+        r->stage = ST_DISK_RAM_NONE;
+        return STATUS_INVALID_PARAMETER;
+    }
+    ram_storage_stack(&g_ram);
+    ram_big_pool(&g_ram);
+    r->hits = g_ram.hits;
+    r->blocks = g_ram.target;
+    r->physical = g_ram.bytes;
+    r->length = g_ram.npairs;
+    r->reserved = g_ram.ro_skip > 0xFFFFFFFFull
+                      ? 0xFFFFFFFFu : (u32)g_ram.ro_skip;
+    r->done = g_ram.ro_write > 0xFFFFFFFFull
+                      ? 0xFFFFFFFFu : (u32)g_ram.ro_write;
+    if (!g_ram.target) {
+        r->stage = ST_DISK_RAM_NONE;
+        return STATUS_NOT_FOUND;
+    }
+    r->stage = ST_DISK_RAM_OK;
+    return STATUS_SUCCESS;
 }
 
 /* ---- TPM hook ---------------------------------------------------------- */
@@ -1950,6 +2478,27 @@ static int worker_step(void) {
             r.stage = ST_DISK_OK;
             r.hits = g_disk_hits;
         }
+    } else if (q.op == OP_DISK_RAM) {
+        /* Same rules as OP_DISK, but no hook: rewrite the cached copies in
+         * pool memory so the identity survives the park unload. */
+        u8* data = (u8*)ch(OFF_DATA);
+        DISK_HDR h;
+        u32 i;
+        if (!data || q.a < sizeof h) {
+            r.status = STATUS_INVALID_PARAMETER; r.stage = ST_BAD;
+            goto reply;
+        }
+        zero(&h, sizeof h);
+        for (i = 0; i < sizeof h; ++i) ((u8*)&h)[i] = data[i];
+        if (!h.count || h.count > 16 ||
+            q.a < sizeof h + (u64)h.count * sizeof(RULE)) {
+            r.status = STATUS_INVALID_PARAMETER; r.stage = ST_BAD;
+            goto reply;
+        }
+        zero(g_ram_rules, sizeof g_ram_rules);
+        for (i = 0; i < h.count * sizeof(RULE); ++i)
+            ((u8*)g_ram_rules)[i] = data[sizeof h + i];
+        r.status = do_disk_ram(g_ram_rules, h.count, &r);
     } else if (q.op == OP_TPM) {
         u8* data = (u8*)ch(OFF_DATA);
         TPM_HDR h;

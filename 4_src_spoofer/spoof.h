@@ -93,6 +93,7 @@
 #define SP_OP_TPM          0x03u
 #define SP_OP_STAT         0x04u
 #define SP_OP_UNLOAD       0x05u
+#define SP_OP_DISK_RAM     0x06u   /* patch cached disk identity in kernel RAM */
 #define SP_OP_STOP         0xFEu
 
 #define SP_WIRE_KEY        0x5A5A5A6Bu
@@ -117,6 +118,8 @@
 #define SP_ST_DISK_OK      0x70u
 #define SP_ST_DISK_NODRV   0x71u   /* \\Device\\Harddisk0\\DR0 missing    */
 #define SP_ST_DISK_NOADM   0x72u   /* caller token is not elevated        */
+#define SP_ST_DISK_RAM_OK  0x73u   /* cached identity patched in kernel RAM */
+#define SP_ST_DISK_RAM_NONE 0x74u  /* no storage cache found to patch     */
 #define SP_ST_TPM_OK       0x80u
 #define SP_ST_TPM_NODRV    0x81u   /* \\??\\TPM device not found          */
 #define SP_ST_TPM_NOADM    0x82u   /* caller token is not elevated        */
@@ -372,6 +375,18 @@ int sp_disk_residual_report(void);
 int sp_disk_heal(SP_CTX* c);
 /* Count of PnP values that disagree with the IOCTL descriptor. */
 int sp_disk_pnp_mismatch_report(void);
+/* Read-only: count DEVICEMAP\Scsi values that still carry the pre-spoof serial
+ * or model recorded in the disk journal (a plaintext leak the IOCTL hook does
+ * not cover). */
+int sp_disk_devicemap_report(void);
+/* After park unloads the image, compare the live IOCTL descriptor with the
+ * replacement identity recorded in the disk journal and count drives that still
+ * return the original serial/model (the cached-instance patch did not survive).
+ * Read-only. */
+int sp_disk_park_report(void);
+/* Offline round trip for the DEVICEMAP value editors (same-length replace,
+ * fixed-width Identifier/InquiryData fields, NVMe "eui." hex page). */
+int sp_disk_selftest(void);
 
 /* GPT disk identity (DiskGUID in the GPT header).  Opt-in: the write is
  * persistent and a failure is reported per disk. */
@@ -516,6 +531,11 @@ int  sp_chan_smbios(const SP_SMBIOS_HDR* hdr, const SP_PATCH* patches,
                     int timeout_ms);
 int  sp_chan_disk(const SP_DISK_HDR* hdr, const SP_RULE* rules,
                   uint32_t count, int enabled, SP_REP* rep, int timeout_ms);
+/* Patch the same identity into the storage stack's cached copies (classpnp
+ * device descriptor, storport unit extension, NVMe identify data) so park mode
+ * keeps returning it after the kernel image is unloaded. */
+int  sp_chan_disk_ram(const SP_RULE* rules, uint32_t count, SP_REP* rep,
+                      int timeout_ms);
 int  sp_chan_tpm(const SP_TPM_HDR* hdr, SP_REP* rep, int timeout_ms);
 int  sp_chan_stat(SP_REP* rep, int timeout_ms);
 int  sp_chan_unload(const char* service, SP_REP* rep, int timeout_ms);

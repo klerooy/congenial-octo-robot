@@ -270,15 +270,15 @@ int sp_engine_apply(SP_CTX* c) {
 
     /* Park only after every vector and the consistency pass, while the hooks
      * are still available.  The module disappears from PsLoadedModuleList, so
-     * EAC no longer has a staged image to name; the tradeoff is that the disk
-     * IOCTL and TPM replies become real again (the registry/on-disk values
-     * stay spoofed). */
+     * EAC no longer has a staged image to name; the disk identity survives in
+     * the pool-memory patch written by OP_DISK_RAM, while TPM replies become
+     * real again (the registry/on-disk values stay spoofed). */
     if (c->park && !c->dry_run) {
         if (sp_driver_park()) {
             sp_log(SP_LOG_OK,
                    "apply: kernel image parked - no staged module remains; disk "
-                   "IOCTL/TPM replies are real at launch (volume serial and "
-                   "registry stay spoofed)");
+                   "descriptor keeps the cached-instance identity, registry and "
+                   "on-disk values stay spoofed");
         } else {
             sp_log(SP_LOG_ERR,
                    "apply: park failed - the staged image is still mapped; use %s "
@@ -287,6 +287,16 @@ int sp_engine_apply(SP_CTX* c) {
                        ? "Restart (Fast Startup preserves the kernel across "
                          "Shutdown)"
                        : "a reboot");
+            ok = 0;
+        }
+        /* The hook is gone now, so this read reflects only the cached-instance
+         * patch.  A drive that still answers with the original serial is the
+         * identity the game would submit at launch. */
+        if (ok && c->kernel && (c->vectors & VEC_DISK) &&
+            sp_disk_park_report() > 0) {
+            sp_log(SP_LOG_ERR,
+                   "apply: park left a real disk descriptor exposed - do not "
+                   "launch the game");
             ok = 0;
         }
     }
@@ -553,6 +563,15 @@ int sp_engine_consistency_report(SP_CTX* c) {
                "consistency: MISMATCH disk PnP model != IOCTL descriptor (disk tamper)");
         ++bad;
     }
+    /* DEVICEMAP\Scsi is a plaintext inquiry mirror outside the PnP cache; the
+     * disk vector rewrites it, but a surviving real serial there is exactly
+     * the cross-check an anti-cheat runs against the spoofed descriptor. */
+    if (sp_disk_devicemap_report() > 0) {
+        sp_log(SP_LOG_WARN,
+               "consistency: MISMATCH DEVICEMAP inquiry mirror exposes the real "
+               "disk (disk tamper)");
+        ++bad;
+    }
     if (sp_journal_exists(JV_GPU)) {
         sp_log(SP_LOG_WARN,
                "consistency: MISMATCH display name != PCI VendorId/DeviceId (GPU tamper)");
@@ -671,8 +690,19 @@ int sp_engine_preflight(SP_CTX* c) {
             ++bad;
         } else {
             sp_log(SP_LOG_INFO,
-                   "preflight: park mode - no kernel hooks; disk IOCTL and TPM "
-                   "replies are real, registry and volume serial stay spoofed");
+                   "preflight: park mode - no kernel hooks; the cached disk "
+                   "descriptor and registry keep the spoofed identity, TPM "
+                   "replies are real");
+            if (sp_journal_exists(JV_DISK)) {
+                int live = sp_disk_park_report();
+                if (live) {
+                    sp_log(c->kernel ? SP_LOG_ERR : SP_LOG_WARN,
+                           "preflight: %d disk descriptor(s) still name the "
+                           "original hardware (park patch lost, e.g. after a "
+                           "reboot); run apply again", live);
+                    if (c->kernel) ++bad;
+                }
+            }
         }
     } else if (c->kernel) {
         SP_REP rep;
@@ -1053,6 +1083,7 @@ int sp_engine_selftest(void) {
     }
     if (!sp_gpt_selftest()) ok = 0;
     if (!sp_pnp_selftest()) ok = 0;
+    if (!sp_disk_selftest()) ok = 0;
     if (!sp_reg_selftest()) {
         sp_log(SP_LOG_ERR, "reg selftest: REG_SZ is not UTF-16LE");
         ok = 0;

@@ -1,4 +1,4 @@
-﻿/* spoof_disk.c - disk identity vector (PnP cache + optional kernel hook).
+/* spoof_disk.c - disk identity vector (PnP cache + optional kernel hook).
  *
  * User side enumerates physical drives through IOCTL_STORAGE_QUERY_PROPERTY,
  * keeps the exact strings the storage stack returns, and generates same-length
@@ -209,6 +209,215 @@ static int patch_pnp_names(sp_journal* j, const SP_DISK_ID* oldid,
     return (int)hits;
 }
 
+/* ---- HARDWARE\DEVICEMAP\Scsi (volatile inquiry mirror) ------------------ */
+/* The port driver writes the inquiry result here at enumeration: the serial
+ * verbatim in SerialNumber, the model/revision in Identifier and InquiryData,
+ * and the serial-derived ASCII designator (NVMe EUI) in DeviceIdentifierPage.
+ * None of these follow the IOCTL hook, so an anti-cheat could read the real
+ * serial out of the registry even while every descriptor reply is rewritten.
+ * The values are same-length in-place edits and are journaled with the disk
+ * vector; the hive is volatile, so a reboot also drops them. */
+#define DEVMAP_KEY "HARDWARE\\DEVICEMAP\\Scsi"
+
+static int ascii_alnum_form(const char* src, char* out, size_t cap) {
+    size_t i, o = 0;
+    for (i = 0; src[i]; ++i) {
+        char c = src[i];
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z')) {
+            if (o + 1 >= cap) return 0;
+            out[o++] = c;
+        }
+    }
+    out[o] = 0;
+    return o > 0;
+}
+
+/* Exact same-length replacement over a binary value.  Registry strings keep
+ * their trailing NUL/padding, so the caller bounds len to the string body. */
+static int bin_replace(unsigned char* b, DWORD len, const char* oldt,
+                       const char* newt) {
+    size_t n = strlen(oldt), m = strlen(newt);
+    DWORD i;
+    int hits = 0;
+    if (!n || n != m || len < n) return 0;
+    for (i = 0; i + n <= len; ++i) {
+        if (memcmp(b + i, oldt, n) == 0) {
+            memcpy(b + i, newt, n);
+            ++hits;
+            i += (DWORD)n - 1;
+        }
+    }
+    return hits;
+}
+
+/* Number of leading bytes of tok that the fixed-width segment starts with.
+ * SCSI product/revision fields are NUL- or space-padded, so a shortened value
+ * still matches its full string prefix. */
+static size_t seg_prefix(const unsigned char* seg, size_t seglen,
+                         const char* tok) {
+    size_t i, n = strlen(tok);
+    if (!n) return 0;
+    for (i = 0; i < n && i < seglen; ++i) {
+        if (seg[i] == 0 || seg[i] != (unsigned char)tok[i]) break;
+    }
+    return i;
+}
+
+static int seg_put(unsigned char* seg, size_t seglen, const char* oldtok,
+                   const char* newtok) {
+    size_t m = seg_prefix(seg, seglen, oldtok), n = strlen(newtok);
+    if (m < 4 || n < m) return 0;
+    memcpy(seg, newtok, m);
+    return 1;
+}
+
+typedef int (*VAL_EDIT)(unsigned char* b, DWORD len, const SP_DISK_ID* oldid,
+                        const SP_DISK_ID* newid);
+
+static int edit_serial(unsigned char* b, DWORD len, const SP_DISK_ID* oldid,
+                       const SP_DISK_ID* newid) {
+    if (len < 2) return 0;
+    return bin_replace(b, len - 1, oldid->serial, newid->serial);
+}
+static int edit_identifier(unsigned char* b, DWORD len,
+                           const SP_DISK_ID* oldid, const SP_DISK_ID* newid) {
+    int changed = 0;
+    if (len < 28) return 0;
+    changed |= seg_put(b + 8, 16, oldid->model, newid->model);
+    changed |= seg_put(b + 24, 4, oldid->rev, newid->rev);
+    return changed;
+}
+static int edit_inquiry(unsigned char* b, DWORD len, const SP_DISK_ID* oldid,
+                        const SP_DISK_ID* newid) {
+    int changed = 0;
+    if (len < 36) return 0;
+    changed |= seg_put(b + 16, 16, oldid->model, newid->model);
+    changed |= seg_put(b + 32, 4, oldid->rev, newid->rev);
+    return changed;
+}
+static int edit_devid(unsigned char* b, DWORD len, const SP_DISK_ID* oldid,
+                      const SP_DISK_ID* newid) {
+    char oa[64], na[64];
+    int changed = 0;
+    if (len <= 8) return 0;
+    changed += bin_replace(b + 8, len - 8, oldid->serial, newid->serial);
+    if (ascii_alnum_form(oldid->serial, oa, sizeof oa) &&
+        ascii_alnum_form(newid->serial, na, sizeof na) &&
+        strlen(oa) == strlen(na))
+        changed += bin_replace(b + 8, len - 8, oa, na);
+    return changed;
+}
+
+static int devicemap_value(sp_journal* j, const char* path, const char* name,
+                           DWORD want, VAL_EDIT edit,
+                           const SP_DISK_ID* oldid, const SP_DISK_ID* newid) {
+    DWORD type = 0, len = 0;
+    unsigned char* raw = NULL;
+    unsigned char* neu;
+    if (!sp_reg_get(path, name, &type, &raw, &len)) return 0;
+    if (type != want || !len) { free(raw); return 0; }
+    neu = malloc(len);
+    if (!neu) { free(raw); return 0; }
+    memcpy(neu, raw, len);
+    if (!edit(neu, len, oldid, newid) || memcmp(neu, raw, len) == 0) {
+        free(neu); free(raw);
+        return 0;
+    }
+    if (!sp_reg_set(path, name, type, neu, len)) {
+        free(neu); free(raw);
+        return 0;
+    }
+    sp_journal_reg(j, path, name, type, raw, len, 0, neu, len);
+    free(neu); free(raw);
+    return 1;
+}
+
+static int patch_lun_key(sp_journal* j, const char* path,
+                         const SP_DISK_ID* oldid, const SP_DISK_ID* newid) {
+    int hits = 0;
+    hits += devicemap_value(j, path, "SerialNumber", REG_SZ, edit_serial,
+                            oldid, newid);
+    hits += devicemap_value(j, path, "Identifier", REG_SZ, edit_identifier,
+                            oldid, newid);
+    hits += devicemap_value(j, path, "InquiryData", REG_BINARY, edit_inquiry,
+                            oldid, newid);
+    hits += devicemap_value(j, path, "DeviceIdentifierPage", REG_BINARY,
+                            edit_devid, oldid, newid);
+    return hits;
+}
+
+typedef int (*LUN_FN)(void* ctx, const char* path);
+
+typedef struct {
+    sp_journal* j;
+    const SP_DISK_ID* oldid;
+    const SP_DISK_ID* newid;
+} LUN_PATCH;
+
+static int devicemap_luns(const char* path, int depth, LUN_FN fn, void* ctx) {
+    char** names = NULL;
+    unsigned count = 0, i;
+    int calls = 0;
+    if (depth > 3 || !sp_reg_enum_subkeys(path, &names, &count)) return 0;
+    for (i = 0; i < count; ++i) {
+        char next[512];
+        if (_snprintf_s(next, sizeof next, _TRUNCATE, "%s\\%s", path,
+                        names[i]) <= 0)
+            continue;
+        if (_strnicmp(names[i], "Logical Unit Id", 15) == 0)
+            calls += fn(ctx, next);
+        else
+            calls += devicemap_luns(next, depth + 1, fn, ctx);
+    }
+    sp_reg_free_list(names, count);
+    return calls;
+}
+
+static int patch_lun_ctx(void* ctx, const char* path) {
+    LUN_PATCH* p = (LUN_PATCH*)ctx;
+    return patch_lun_key(p->j, path, p->oldid, p->newid);
+}
+
+static int patch_devicemap(sp_journal* j, const SP_DISK_ID* oldid,
+                           const SP_DISK_ID* newid) {
+    LUN_PATCH p;
+    p.j = j;
+    p.oldid = oldid;
+    p.newid = newid;
+    return devicemap_luns(DEVMAP_KEY, 0, patch_lun_ctx, &p);
+}
+
+static unsigned disk_make_rules(SP_RULE* out, unsigned cap,
+                                const SP_DISK_ID* oldid, const SP_DISK_ID* newid,
+                                unsigned count) {
+    unsigned i, n = 0;
+    for (i = 0; i < count && n < cap; ++i) {
+        SP_RULE* r = &out[n];
+        size_t sl = strlen(oldid[i].serial);
+        size_t ml = strlen(oldid[i].model);
+        size_t rl = strlen(oldid[i].rev);
+        if (sl != strlen(newid[i].serial) || ml != strlen(newid[i].model) ||
+            rl != strlen(newid[i].rev))
+            continue;
+        if (sl >= sizeof r->old_serial || ml >= sizeof r->old_model ||
+            rl >= sizeof r->old_rev)
+            continue;
+        memset(r, 0, sizeof *r);
+        r->serial_len = (uint32_t)sl;
+        r->model_len = (uint32_t)ml;
+        r->rev_len = (uint32_t)rl;
+        memcpy(r->old_serial, oldid[i].serial, sl);
+        memcpy(r->new_serial, newid[i].serial, sl);
+        memcpy(r->old_model, oldid[i].model, ml);
+        memcpy(r->new_model, newid[i].model, ml);
+        memcpy(r->old_rev, oldid[i].rev, rl);
+        memcpy(r->new_rev, newid[i].rev, rl);
+        ++n;
+    }
+    return n;
+}
+
 /* Arm or disarm the kernel IOCTL_STORAGE_QUERY_PROPERTY hook.  The wire rule
  * carries the same-length original and replacement runs; the driver rewrites a
  * reply only when the original bytes are still present, so the call is
@@ -217,7 +426,7 @@ static int disk_kernel_apply(SP_CTX* c, int enable) {
     SP_RULE rules[SP_MAX_DISKS];
     SP_DISK_HDR hdr;
     SP_REP rep;
-    unsigned i, n = 0;
+    unsigned n = 0;
 
     if (!sp_driver_ready()) {
         sp_log(SP_LOG_WARN,
@@ -229,27 +438,18 @@ static int disk_kernel_apply(SP_CTX* c, int enable) {
 
     if (enable) {
         if (!c->disk_scan_ok && !sp_disk_scan(c, c->verbose)) return 0;
-        for (i = 0; i < c->disk.count && n < SP_MAX_DISKS; ++i) {
-            SP_DISK_ID oldid = c->disk.rule[i].oldid;
-            SP_DISK_ID newid = c->disk.rule[i].newid;
-            SP_RULE* r = &rules[n];
-            size_t sl, ml, rl;
-            sl = strlen(oldid.serial); ml = strlen(oldid.model); rl = strlen(oldid.rev);
-            if (sl >= sizeof r->old_serial || ml >= sizeof r->old_model ||
-                rl >= sizeof r->old_rev) {
-                sp_log(SP_LOG_WARN, "disk %u: identity too long for the kernel rule", i);
-                continue;
+        n = 0;
+        {
+            unsigned i;
+            for (i = 0; i < c->disk.count && n < SP_MAX_DISKS; ++i) {
+                unsigned one = disk_make_rules(&rules[n], 1,
+                                               &c->disk.rule[i].oldid,
+                                               &c->disk.rule[i].newid, 1);
+                if (!one)
+                    sp_log(SP_LOG_WARN,
+                           "disk %u: identity too long for the kernel rule", i);
+                n += one;
             }
-            r->serial_len = (uint32_t)sl;
-            r->model_len  = (uint32_t)ml;
-            r->rev_len    = (uint32_t)rl;
-            memcpy(r->old_serial, oldid.serial, sl);
-            memcpy(r->new_serial, newid.serial, sl);
-            memcpy(r->old_model, oldid.model, ml);
-            memcpy(r->new_model, newid.model, ml);
-            memcpy(r->old_rev, oldid.rev, rl);
-            memcpy(r->new_rev, newid.rev, rl);
-            ++n;
         }
         if (!n) {
             sp_log(SP_LOG_ERR, "disk: kernel mode has no usable drive rule");
@@ -269,9 +469,103 @@ static int disk_kernel_apply(SP_CTX* c, int enable) {
     return 1;
 }
 
+/* Patch the cached copies in pool memory (classpnp descriptor, storport unit
+ * extension, NVMe identify data, big-pool buffers).  Returns 1 on success; the
+ * driver reports how many runs it actually replaced. */
+static int disk_ram_apply(SP_CTX* c) {
+    SP_RULE rules[SP_MAX_DISKS];
+    SP_REP rep;
+    unsigned n = 0, i;
+    if (!sp_driver_ready()) return 0;
+    for (i = 0; i < c->disk.count && n < SP_MAX_DISKS; ++i)
+        n += disk_make_rules(&rules[n], 1, &c->disk.rule[i].oldid,
+                             &c->disk.rule[i].newid, 1);
+    if (!n) return 0;
+    memset(&rep, 0, sizeof rep);
+    if (!sp_chan_disk_ram(rules, n, &rep, 180000) || rep.status < 0) {
+        sp_log(SP_LOG_WARN,
+               "disk: cached-identity patch failed (status 0x%08x, stage 0x%02x)",
+               (unsigned)rep.status, rep.stage);
+        return 0;
+    }
+    if (!rep.hits)
+        sp_log(SP_LOG_WARN,
+               "disk: cached-identity sweep replaced nothing (%llu range(s), "
+               "%llu bytes); the descriptor may revert to the real serial after "
+               "park", (unsigned long long)rep.blocks,
+               (unsigned long long)rep.physical);
+    else
+        sp_log(SP_LOG_OK,
+               "disk: cached identity patched in kernel RAM (%llu run(s), %llu "
+               "range(s), %llu bytes)", (unsigned long long)rep.hits,
+               (unsigned long long)rep.blocks,
+               (unsigned long long)rep.physical);
+    if (rep.done)
+        sp_log(SP_LOG_INFO,
+               "disk: %u cached run(s) written through read-only pool pages",
+               (unsigned)rep.done);
+    if (rep.reserved)
+        sp_log(SP_LOG_INFO,
+               "disk: %u cached run(s) left untouched in read-only image pages",
+               (unsigned)rep.reserved);
+    return rep.hits ? 1 : 0;
+}
+
+/* Reverse the pool-memory patch before the journal is reverted.  The journal
+ * blob still holds the real (oldid) and fake (newid) pairs; the replacement is
+ * sent as newid -> oldid so the storage stack's cached copies name the real
+ * drive again.  A wrong-direction pass would be a no-op, not corruption: the
+ * sweep only rewrites runs that still contain the source token. */
+static int disk_ram_revert(void) {
+    sp_journal* j;
+    SP_RULE rules[SP_MAX_DISKS];
+    SP_REP rep;
+    unsigned kind, n = 0;
+    char* name;
+    DWORD type, oldlen, newlen;
+    unsigned char *oldv, *newv;
+    int absent;
+
+    if (!sp_driver_ready()) return 0;
+    j = sp_journal_open(JV_DISK);
+    if (!j) return 0;
+    while (n < SP_MAX_DISKS &&
+           sp_journal_next(j, &kind, &name, &type, &oldv, &oldlen, &absent,
+                           &newv, &newlen)) {
+        SP_DISK_ID oldid, newid;
+        unsigned got;
+        if (kind != SP_JK_BLOB || oldlen != sizeof oldid ||
+            newlen != sizeof newid)
+            continue;
+        memcpy(&oldid, oldv, sizeof oldid);
+        memcpy(&newid, newv, sizeof newid);
+        got = disk_make_rules(&rules[n], SP_MAX_DISKS - n, &newid, &oldid, 1);
+        if (!got)
+            sp_log(SP_LOG_WARN,
+                   "disk: cached-identity reverse skipped for \"%s\"",
+                   oldid.model);
+        n += got;
+    }
+    sp_journal_close(j);
+    if (!n) return 0;
+
+    memset(&rep, 0, sizeof rep);
+    if (!sp_chan_disk_ram(rules, n, &rep, 180000) || rep.status < 0) {
+        sp_log(SP_LOG_WARN,
+               "disk: cached-identity reverse failed (status 0x%08x, stage "
+               "0x%02x); a reboot clears it", (unsigned)rep.status, rep.stage);
+        return 0;
+    }
+    sp_log(SP_LOG_OK,
+           "disk: cached identity restored in kernel RAM (%llu run(s), %llu "
+           "range(s))", (unsigned long long)rep.hits,
+           (unsigned long long)rep.blocks);
+    return 1;
+}
+
 int sp_disk_apply(SP_CTX* c, int restore) {
     sp_journal* j;
-    unsigned i, reg_hits = 0;
+    unsigned i, reg_hits = 0, dm_hits = 0;
 
     if (restore) {
         unsigned drift = 0;
@@ -279,8 +573,10 @@ int sp_disk_apply(SP_CTX* c, int restore) {
 
         /* The physical descriptor hook is independent of the journal: disarm
          * it first so the real serial is visible again even on a machine whose
-         * journal was lost. */
+         * journal was lost.  The pool-memory patch is reversed while the
+         * journal still holds the pairs. */
         if (sp_driver_ready()) (void)disk_kernel_apply(c, 0);
+        (void)disk_ram_revert();
 
         n = sp_journal_revert(JV_DISK, c->force, &drift);
         if (n == -1) {
@@ -319,6 +615,10 @@ int sp_disk_apply(SP_CTX* c, int restore) {
                    i, c->disk.rule[i].oldid.model, newid.model,
                    c->kernel ? "kernel IOCTL hook + PnP cache"
                              : "PnP cache; IOCTL serial stays real");
+            if (sp_reg_key_exists(DEVMAP_KEY))
+                sp_log(SP_LOG_INFO,
+                       "disk %u: DEVICEMAP inquiry mirror would also be "
+                       "rewritten (serial/model/revision)", i);
         }
         return 1;
     }
@@ -360,6 +660,23 @@ int sp_disk_apply(SP_CTX* c, int restore) {
                    "remain real", i, oldid.model);
         }
 
+        /* HARDWARE\DEVICEMAP\Scsi is a separate, plaintext copy written by the
+         * port driver.  It is patched for every disk vector, including the
+         * registry-only mode, because no IOCTL hook reaches it either way. */
+        {
+            int dm = patch_devicemap(j, &oldid, &newid);
+            if (dm) {
+                dm_hits += (unsigned)dm;
+                sp_log(SP_LOG_OK,
+                       "disk %u: %d DEVICEMAP value(s) changed (SerialNumber/"
+                       "Identifier/InquiryData)", i, dm);
+            } else if (sp_reg_key_exists(DEVMAP_KEY)) {
+                sp_log(SP_LOG_WARN,
+                       "disk %u: DEVICEMAP did not match \"%s\"; the inquiry "
+                       "mirror keeps the real serial", i, oldid.model);
+            }
+        }
+
         /* The blob records the serial plan; restore uses it for reporting. */
         sp_journal_blob(j, oldid.path[0] ? oldid.path : "disk",
                         &oldid, sizeof oldid, &newid, sizeof newid);
@@ -374,6 +691,12 @@ int sp_disk_apply(SP_CTX* c, int restore) {
         sp_log(SP_LOG_ERR, "disk: journal write failed");
         return 0;
     }
+
+    /* The registry copy is settled; now rewrite the copies that live in the
+     * storage stack's pool memory.  Park unloads this image later, so the hook
+     * cannot be the thing that keeps the identity consistent. */
+    if (c->kernel) (void)disk_ram_apply(c);
+
     if (c->kernel) {
         sp_log(SP_LOG_OK,
                "disk: kernel hook armed; IOCTL_STORAGE_QUERY_PROPERTY, WMI and "
@@ -388,6 +711,53 @@ int sp_disk_apply(SP_CTX* c, int restore) {
                "IOCTL_STORAGE_QUERY_PROPERTY still returns the real serial");
     }
     return 1;
+}
+/* Park unloads the IRP hook, so the descriptor is then served straight from the
+ * storage stack's cached inquiry buffer - the one OP_DISK_RAM rewrote.  This
+ * compares the live reply with the replacement identity recorded in the disk
+ * journal (the same pair survives a process restart, unlike the apply plan) and
+ * counts drives that still name the original hardware.  Read-only. */
+int sp_disk_park_report(void) {
+    sp_journal* j = sp_journal_open(JV_DISK);
+    unsigned kind, bad = 0, seen = 0;
+    char* tag;
+    DWORD type, oldlen, newlen;
+    unsigned char *oldv, *newv;
+    int absent;
+    if (!j) return 0;
+    while (sp_journal_next(j, &kind, &tag, &type, &oldv, &oldlen, &absent,
+                           &newv, &newlen)) {
+        SP_DISK_ID oldid, newid, live;
+        const char* p;
+        int idx = -1;
+        if (kind != SP_JK_BLOB || oldlen != sizeof oldid ||
+            newlen != sizeof newid)
+            continue;
+        memcpy(&oldid, oldv, sizeof oldid);
+        memcpy(&newid, newv, sizeof newid);
+        p = strstr(oldid.path, "PhysicalDrive");
+        if (p) idx = atoi(p + 13);
+        if (idx < 0) continue;
+        ++seen;
+        if (!read_descriptor(idx, &live, 0)) continue;
+        if (newid.serial[0] && strcmp(live.serial, newid.serial) != 0) {
+            sp_log(SP_LOG_WARN,
+                   "park: %s still returns serial \"%s\" (journal wants "
+                   "\"%s\")", live.path, live.serial, newid.serial);
+            ++bad;
+        } else if (newid.model[0] && strcmp(live.model, newid.model) != 0) {
+            sp_log(SP_LOG_WARN,
+                   "park: %s returns the original model \"%s\" (journal wants "
+                   "\"%s\")", live.path, live.model, newid.model);
+            ++bad;
+        }
+    }
+    sp_journal_close(j);
+    if (seen && !bad)
+        sp_log(SP_LOG_OK,
+               "park: disk descriptor matches the journaled replacement "
+               "identity with the image unloaded");
+    return (int)bad;
 }
 
 int sp_disk_verify(SP_CTX* c) {
@@ -571,4 +941,190 @@ int sp_disk_pnp_mismatch_report(void) {
     unsigned bad = 0;
     (void)disk_pnp_sync(NULL, 0, &bad);
     return (int)bad;
+}
+
+/* ---- read-only DEVICEMAP leak report ----------------------------------- */
+/* After apply, the journal blob holds the real identity (oldid); the registry
+ * copy should no longer contain any of it.  This walks the same LUN keys the
+ * patch touched and counts values that still expose the real serial, model or
+ * revision - the cross-check an anti-cheat performs against a spoofed cache. */
+static int bin_contains(const unsigned char* b, DWORD len, const char* tok) {
+    size_t n = strlen(tok), i;
+    if (!n || len < n) return 0;
+    for (i = 0; i + n <= len; ++i)
+        if (memcmp(b + i, tok, n) == 0) return 1;
+    return 0;
+}
+
+static int reg_has_token(const char* path, const char* name, const char* tok) {
+    DWORD type = 0, len = 0;
+    unsigned char* raw = NULL;
+    int hit;
+    if (!tok || !tok[0]) return 0;
+    if (!sp_reg_get(path, name, &type, &raw, &len)) return 0;
+    hit = bin_contains(raw, len, tok);
+    free(raw);
+    return hit;
+}
+
+typedef struct {
+    const SP_DISK_ID* id;
+    unsigned hits;
+} LEAK_CTX;
+
+static int leak_lun(void* ctx, const char* path) {
+    LEAK_CTX* k = (LEAK_CTX*)ctx;
+    char oa[64];
+    unsigned h = 0;
+    h += reg_has_token(path, "SerialNumber", k->id->serial);
+    h += reg_has_token(path, "Identifier", k->id->model);
+    h += reg_has_token(path, "Identifier", k->id->rev);
+    h += reg_has_token(path, "InquiryData", k->id->model);
+    h += reg_has_token(path, "DeviceIdentifierPage", k->id->serial);
+    if (ascii_alnum_form(k->id->serial, oa, sizeof oa))
+        h += reg_has_token(path, "DeviceIdentifierPage", oa);
+    k->hits += h;
+    return 0;
+}
+
+int sp_disk_devicemap_report(void) {
+    sp_journal* j = sp_journal_open(JV_DISK);
+    unsigned kind, hits = 0, disks = 0;
+    char* name;
+    DWORD type, oldlen, newlen;
+    unsigned char *oldv, *newv;
+    int absent;
+
+    if (!j) {
+        sp_log(SP_LOG_INFO,
+               "consistency: DEVICEMAP check skipped (no disk journal)");
+        return 0;
+    }
+    while (sp_journal_next(j, &kind, &name, &type, &oldv, &oldlen, &absent,
+                           &newv, &newlen)) {
+        SP_DISK_ID id;
+        LEAK_CTX k;
+        if (kind != SP_JK_BLOB || oldlen != sizeof id) continue;
+        memcpy(&id, oldv, sizeof id);
+        k.id = &id;
+        k.hits = 0;
+        devicemap_luns(DEVMAP_KEY, 0, leak_lun, &k);
+        if (k.hits) {
+            sp_log(SP_LOG_WARN,
+                   "consistency: MISMATCH DEVICEMAP still exposes \"%s\" "
+                   "(serial \"%s\", %u value(s))", id.model, id.serial, k.hits);
+            hits += k.hits;
+        }
+        ++disks;
+    }
+    sp_journal_close(j);
+    if (!disks) return 0;
+    if (!hits)
+        sp_log(SP_LOG_OK,
+               "consistency: DEVICEMAP inquiry mirror matches the spoofed "
+               "identity");
+    return (int)hits;
+}
+/* ---- offline selftest for the DEVICEMAP value editors ------------------- */
+/* The buffers below reproduce the two layouts this machine actually writes:
+ * a SATA LUN (28-char Identifier with the model at +8 and the 4-char revision
+ * at +24; 36-byte InquiryData with the model at +16 and the revision at +32)
+ * and an NVMe LUN (DeviceIdentifierPage carrying "eui." followed by the serial
+ * in ASCII hex, which is why the editors also try the alphanumeric form). */
+int sp_disk_selftest(void) {
+    SP_DISK_ID oldid, newid;
+    unsigned char b[12];
+    unsigned char seg[16];
+    unsigned char idb[29];
+    unsigned char inq[36];
+    unsigned char dev[44];
+    unsigned char eui[16];
+    int fails = 0;
+    memset(&oldid, 0, sizeof oldid);
+    memset(&newid, 0, sizeof newid);
+    strcpy_s(oldid.model, sizeof oldid.model, "TOSHIBA-TR200");
+    strcpy_s(oldid.rev, sizeof oldid.rev, "SBFA13.1");
+    strcpy_s(oldid.serial, sizeof oldid.serial, "98TB7533K4FP");
+    strcpy_s(newid.model, sizeof newid.model, "TOSHIBA-TR262");
+    strcpy_s(newid.rev, sizeof newid.rev, "QWER99.9");
+    strcpy_s(newid.serial, sizeof newid.serial, "11TB9933M7GQ");
+    /* Every occurrence is replaced, same length in and out. */
+    memset(b, 0, sizeof b);
+    memcpy(b, "ABC123ABC", 9);
+    if (bin_replace(b, 9, "ABC", "XYZ") != 2 || memcmp(b, "XYZ123XYZ", 9) != 0) {
+        sp_log(SP_LOG_ERR, "disk selftest: bin_replace FAIL");
+        ++fails;
+    }
+    /* Fixed-width identifier segment: only the matched prefix is overwritten,
+     * so the space/NUL padding stays. */
+    memset(seg, ' ', sizeof seg);
+    memcpy(seg, "TOSHIBA-TR200", 13);
+    if (!seg_put(seg, sizeof seg, "TOSHIBA-TR200", "TOSHIBA-TR262") ||
+        memcmp(seg, "TOSHIBA-TR262   ", 16) != 0) {
+        sp_log(SP_LOG_ERR, "disk selftest: seg_put FAIL");
+        ++fails;
+    }
+    /* A shorter replacement cannot be written into a wider run without moving
+     * the following field; the editor must refuse instead of truncating. */
+    if (seg_put(seg, sizeof seg, "TOSHIBA-TR262", "TOSHIBA")) {
+        sp_log(SP_LOG_ERR, "disk selftest: seg_put short-run guard FAIL");
+        ++fails;
+    }
+    /* Identifier: "        TOSHIBA-TR200   SBFA" + NUL. */
+    memset(idb, 0, sizeof idb);
+    memcpy(idb, "        TOSHIBA-TR200   SBFA", 28);
+    if (!edit_identifier(idb, sizeof idb, &oldid, &newid) ||
+        memcmp(idb + 8, "TOSHIBA-TR262   ", 16) != 0 ||
+        memcmp(idb + 24, "QWER", 4) != 0 || idb[28] != 0) {
+        sp_log(SP_LOG_ERR, "disk selftest: Identifier layout FAIL");
+        ++fails;
+    }
+    /* InquiryData: model at +16 with the terminator preserved, revision +32. */
+    memset(inq, 0, sizeof inq);
+    memcpy(inq + 16, "TOSHIBA-TR200", 13);
+    inq[30] = inq[31] = ' ';
+    memcpy(inq + 32, "SBFA", 4);
+    if (!edit_inquiry(inq, sizeof inq, &oldid, &newid) ||
+        memcmp(inq + 16, "TOSHIBA-TR262", 13) != 0 || inq[29] != 0 ||
+        memcmp(inq + 32, "QWER", 4) != 0) {
+        sp_log(SP_LOG_ERR, "disk selftest: InquiryData layout FAIL");
+        ++fails;
+    }
+    /* NVMe DeviceIdentifierPage: 8-byte header, "eui." and the serial in hex.
+     * The alphanumeric form of the serial is what appears there, so the plain
+     * dotted serial must not match on its own. */
+    strcpy_s(oldid.serial, sizeof oldid.serial,
+             "0000_0000_0000_0000_707C_18B1_FEF5_25A5.");
+    strcpy_s(newid.serial, sizeof newid.serial,
+             "1111_1111_1111_1111_8A9D_29C2_0F06_36B6.");
+    memset(dev, 0, sizeof dev);
+    dev[1] = 0x83; dev[3] = 0x28;
+    dev[4] = 3; dev[5] = 8; dev[7] = 0x24;
+    memcpy(dev + 8, "eui.0000000000000000707C18B1FEF525A5", 36);
+    if (!edit_devid(dev, sizeof dev, &oldid, &newid) ||
+        memcmp(dev + 8, "eui.11111111111111118A9D29C20F0636B6", 36) != 0) {
+        sp_log(SP_LOG_ERR, "disk selftest: DeviceIdentifierPage FAIL");
+        ++fails;
+    }
+    /* SATA page carries a raw 8-byte EUI, not the serial: nothing must change. */
+    memset(eui, 0, sizeof eui);
+    eui[1] = 0x83; eui[3] = 0x0C;
+    eui[8] = 0x58; eui[9] = 0xCE; eui[15] = 0x3C;
+    strcpy_s(oldid.serial, sizeof oldid.serial, "98TB7533K4FP");
+    if (edit_devid(eui, sizeof eui, &oldid, &newid)) {
+        sp_log(SP_LOG_ERR, "disk selftest: EUI false positive FAIL");
+        ++fails;
+    }
+    /* Leak check primitive: after the edits the old tokens are gone. */
+    if (!bin_contains((const unsigned char*)"xx98TB7533K4FPyy", 16,
+                      "98TB7533K4FP") ||
+        bin_contains((const unsigned char*)"xx11TB9933M7GQyy", 16,
+                     "98TB7533K4FP")) {
+        sp_log(SP_LOG_ERR, "disk selftest: leak match FAIL");
+        ++fails;
+    }
+    if (!fails)
+        sp_log(SP_LOG_OK,
+               "disk selftest: DEVICEMAP editors ok (SATA + NVMe layouts)");
+    return fails == 0;
 }

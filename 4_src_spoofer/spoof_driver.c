@@ -2113,7 +2113,9 @@ static int park_in_child(void) {
     }
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    return code == 0;
+    /* Exit 2 means the image unloaded but a disk descriptor still named the
+     * real hardware; that is a warning, not a failed unload. */
+    return code == 0 || code == 2;
 }
 
 static const char* mark_yes(int present) { return present ? "yes" : "no"; }

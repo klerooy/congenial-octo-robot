@@ -18,10 +18,14 @@
  *   0x00010008  OP_UNLOAD: the resident image retires the borrowed vehicle
  *               (needed for signeddrv, whose IoCreateDriver wrapper leaves the
  *               service driver object without a DriverUnload)
+ *   0x00010009  OP_DISK_RAM: patch the cached disk identity in kernel memory
+ *               (classpnp/storport/miniport inquiry buffers, NVMe identify
+ *               data) so it survives the park unload instead of only living
+ *               in the IRP hook
  */
 #ifndef SPOOF_PROTO_H
 #define SPOOF_PROTO_H
 
-#define SPOOF_WIRE_PROTO 0x00010008u
+#define SPOOF_WIRE_PROTO 0x00010009u
 
 #endif /* SPOOF_PROTO_H */
